@@ -148,9 +148,20 @@ func appendConvertedMessages(o *OpenAIRequest, a *anthropic.Request, cfg *config
 // applyNativeTools attaches OpenAI function tools and translated tool choice settings.
 func applyNativeTools(o *OpenAIRequest, a *anthropic.Request, cfg *config.Config) {
 	o.Tools = nativeOpenAITools(a.Tools, cfg.ForwardCacheControl)
+	if len(o.Tools) == 0 {
+		return
+	}
 	if toolChoice := nativeToolChoice(a.ToolChoice); len(toolChoice) > 0 {
 		o.ToolChoice = toolChoice
+		return
 	}
+	// Send tool_choice explicitly when the client omits it. "auto" is the documented
+	// OpenAI default whenever tools are present, so this changes nothing semantically,
+	// but runtimes behave measurably differently when the field is absent: an SGLang
+	// server running Qwen2.5-Coder replays the previous tool call as fenced JSON instead
+	// of answering from the tool result it was just given. Being explicit avoids relying
+	// on each runtime's idea of the default.
+	o.ToolChoice = json.RawMessage(`"auto"`)
 }
 
 // nativeOpenAITools converts custom Anthropic tools into OpenAI function tools.

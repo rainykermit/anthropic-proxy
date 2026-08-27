@@ -197,6 +197,13 @@ checks. The ones that matter most:
 Run it after every model swap and after any change to `.env`. It is the fastest way to
 tell a model problem from a configuration problem.
 
+When a check fails, `./scripts/repro-tool-loop.sh` narrows it down: it sends ten variants
+of the same tool-result conversation directly to the model server, each differing by one
+field, so whichever one succeeds names the cause. Two real bugs were found this way that
+both looked like "the model is too small" from the outside -- a missing `content` key
+causing an upstream 500, and an omitted `tool_choice` making the model replay its previous
+tool call instead of answering. Neither was a capability problem.
+
 To exercise the proxy without a GPU -- useful when changing proxy settings, or to see what
 a misconfigured server looks like -- run the bundled mock:
 
@@ -227,6 +234,8 @@ working; fix the server flags anyway, since the net costs quality and latency.
 | Repeats itself, ignores corrections | Temperature too high (client sends 1) or exactly 0 | Use the sampling block in `.env.example` |
 | Upstream 400 partway into a session | `max_tokens` plus prompt exceeds the window | Set `CONTEXT_WINDOW` and `MAX_OUTPUT_TOKENS` |
 | Tool runs with no arguments | Malformed JSON arguments from the model | Already repaired by the proxy; check logs for `discarded malformed tool call` |
+| Model repeats its tool call as fenced JSON instead of using the result | `tool_choice` absent from the request | Fixed in the proxy: `tool_choice` now defaults to `"auto"` whenever tools are present |
+| Upstream 500 only on turns that replay a tool call | Assistant message sent with no `content` key | Fixed in the proxy: `content` is always sent, even alongside `tool_calls` |
 | One GPU full, one idle | Missing `--tp 2` | Add `--tp 2 --enable-expert-parallel` |
 
 Run the proxy with `ANTHROPIC_PROXY_LOG_LEVEL=debug` while bringing up a new model. It

@@ -80,3 +80,44 @@ func TestToolResultMessageIsWellFormed(t *testing.T) {
 		t.Fatalf("tool content = %s", last.Content)
 	}
 }
+
+// TestToolChoiceDefaultsToAutoWhenToolsPresent guards the field whose absence made an
+// SGLang/Qwen2.5 backend re-emit its previous tool call rather than use the tool result.
+func TestToolChoiceDefaultsToAutoWhenToolsPresent(t *testing.T) {
+	cfg := &config.Config{DefaultModel: "upstream", ForceModel: true, ToolFormat: config.ToolFormatNative}
+	o, err := ToOpenAI(toolResultRequest(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(o.ToolChoice) != `"auto"` {
+		t.Fatalf("tool_choice = %s, want \"auto\" when the client omits it", o.ToolChoice)
+	}
+}
+
+// An explicit client choice must still win over the default.
+func TestExplicitToolChoiceIsPreserved(t *testing.T) {
+	cfg := &config.Config{DefaultModel: "upstream", ForceModel: true, ToolFormat: config.ToolFormatNative}
+	req := toolResultRequest()
+	req.ToolChoice = &anthropic.ToolChoice{Type: "any"}
+	o, err := ToOpenAI(req, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(o.ToolChoice) != `"required"` {
+		t.Fatalf("tool_choice = %s, want the client's choice to be preserved", o.ToolChoice)
+	}
+}
+
+// A request with no tools must not carry a tool_choice at all.
+func TestNoToolChoiceWithoutTools(t *testing.T) {
+	cfg := &config.Config{DefaultModel: "upstream", ForceModel: true, ToolFormat: config.ToolFormatNative}
+	req := toolResultRequest()
+	req.Tools = nil
+	o, err := ToOpenAI(req, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.ToolChoice) != 0 {
+		t.Fatalf("tool_choice = %s, want none when no tools are offered", o.ToolChoice)
+	}
+}
