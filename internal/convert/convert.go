@@ -608,7 +608,11 @@ func convertAssistantBlocks(blocks []anthropic.Block, toolFormat string, toolIDs
 		msg.Content = c
 	}
 	msg.ToolCalls = toolCalls
-	if msg.Content == nil && len(msg.ToolCalls) == 0 {
+	// Always send an explicit content field, even alongside tool calls. Omitting the key
+	// is valid OpenAI, but chat templates and server-side request handling frequently
+	// assume it is present, and a missing key surfaces as an upstream 500 on the very
+	// request that replays a tool call back to the model.
+	if msg.Content == nil {
 		msg.Content = json.RawMessage(`""`)
 	}
 	return []OpenAIMessage{msg}

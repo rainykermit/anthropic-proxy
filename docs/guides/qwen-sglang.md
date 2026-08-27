@@ -143,6 +143,36 @@ claude
 If the proxy listens on anything other than localhost, set
 `ANTHROPIC_PROXY_CLIENT_KEY` and use that exact value as `ANTHROPIC_API_KEY`.
 
+### Running the proxy under systemd
+
+If the proxy runs as a service, rebuilding does **not** change what is serving traffic.
+The old process keeps running until the unit is restarted, and killing it by PID only
+makes systemd respawn it:
+
+```bash
+cd ~/anthropic-proxy && git pull && make build && sudo systemctl restart anthropic-proxy
+sudo journalctl -u anthropic-proxy -n 20 --no-pager
+```
+
+Two things decide which configuration a supervised proxy actually uses, and neither is
+visible from the `.env` on disk:
+
+- **Working directory.** `.env` is read relative to the process's current directory, so
+  the unit needs `WorkingDirectory=/home/gustavo/anthropic-proxy` (or an explicit
+  `EnvironmentFile=` pointing at the file).
+- **Environment variables outrank the file.** Inline `Environment=` lines in the unit beat
+  anything in `.env`, silently.
+
+Check what the running process really has, rather than inferring it:
+
+```bash
+systemctl cat anthropic-proxy
+sudo tr '\0' '\n' < /proc/$(systemctl show -p MainPID --value anthropic-proxy)/environ | grep ANTHROPIC_PROXY
+```
+
+`./scripts/diagnose-backend.sh` performs both of these checks automatically and warns when
+the file you edited is not the configuration in force.
+
 ## 6. Verify the whole path before trusting it
 
 `diagnose-backend.sh` checks the model server. This checks the assembled system the way
