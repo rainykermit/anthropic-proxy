@@ -350,6 +350,46 @@ def check_multi_turn_memory(client, model):
     return r
 
 
+def check_context_budget(client):
+    """Check that the proxy's context settings are coherent with each other.
+
+    A window that is configured but not advertised to the client is the failure that looks
+    like the model forgetting things: the client keeps sending a transcript sized for a
+    much larger window, and the proxy quietly drops the oldest turns to make it fit.
+    """
+    r = Result("Context budget")
+    try:
+        status, body = client.get("/")
+        cfg = json.loads(body)
+    except Exception as e:
+        r.fail(f"could not read proxy configuration: {e}")
+        return r
+
+    window = cfg.get("context_window", 0)
+    client_window = cfg.get("client_context_window", 0)
+    reserve = cfg.get("context_reserve", 0)
+    max_out = cfg.get("max_output_tokens", 0)
+    scale = cfg.get("token_report_scale", 1)
+
+    if not window:
+        r.fail("context_window is not set; long sessions will fail upstream once the "
+               "transcript outgrows the model")
+        return r
+    r.note(f"model window {window}, reserve {reserve}, max output {max_out}")
+
+    if not client_window:
+        r.fail("client_context_window is not set: the client budgets against the window it "
+               "assumes, so it never compacts and history is trimmed without it knowing")
+    elif scale and scale > 1:
+        r.note(f"reporting tokens at {scale:.2f}x so the client compacts near {window} real tokens")
+
+    if max_out and reserve and max_out > window:
+        r.fail(f"max_output_tokens ({max_out}) exceeds the whole context window ({window})")
+    if reserve >= window:
+        r.fail(f"context_reserve ({reserve}) leaves no room for a prompt in a {window} window")
+    return r
+
+
 def check_token_counting(client, model):
     r = Result("Token counting")
     try:
@@ -396,6 +436,7 @@ def main():
     results.append(check_tool_result_loop(client, args.model, call))
     results.append(check_multi_turn_memory(client, args.model))
     results.append(check_token_counting(client, args.model))
+    results.append(check_context_budget(client))
 
     return report(results)
 

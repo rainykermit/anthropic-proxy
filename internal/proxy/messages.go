@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -87,16 +86,7 @@ func (p *Proxy) handleSync(w http.ResponseWriter, ctx context.Context, areq *ant
 	defer cancel()
 
 	reqBytes, _ := json.Marshal(oreq)
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", p.cfg.UpstreamURL, bytes.NewReader(reqBytes))
-	if err != nil {
-		p.errorf("[#%d] create upstream request: %v", reqID, err)
-		anthropic.WriteError(w, http.StatusInternalServerError, "api_error", err.Error())
-		return
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	setUpstreamAuthHeader(httpReq, p.cfg.UpstreamKey)
-
-	resp, err := p.client.Do(httpReq)
+	resp, err := p.doUpstream(ctx, reqBytes, false, reqID)
 	if err != nil {
 		p.errorf("[#%d] upstream request failed: %v", reqID, err)
 		anthropic.WriteError(w, http.StatusBadGateway, "api_error", "upstream: "+err.Error())
@@ -122,6 +112,10 @@ func (p *Proxy) handleSync(w http.ResponseWriter, ctx context.Context, areq *ant
 	if ares.Usage.InputTokens == 0 && ares.Usage.CacheReadInputTokens == 0 && inputTokens > 0 {
 		ares.Usage.InputTokens = inputTokens
 	}
+	// Report input-side counts on the client's scale so its compaction fires in time.
+	ares.Usage.InputTokens = p.cfg.ScaleReportedTokens(ares.Usage.InputTokens)
+	ares.Usage.CacheReadInputTokens = p.cfg.ScaleReportedTokens(ares.Usage.CacheReadInputTokens)
+	ares.Usage.CacheCreationInputTokens = p.cfg.ScaleReportedTokens(ares.Usage.CacheCreationInputTokens)
 	usage = ares.Usage
 	result = metricsResultSuccess
 

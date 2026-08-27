@@ -41,7 +41,9 @@ func (p *Proxy) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		anthropic.WriteError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	n := convert.CountOpenAITokens(oreq)
+	// Reported on the client's scale, matching what /v1/messages returns, so the client's
+	// own budgeting stays consistent across both endpoints.
+	n := p.cfg.ScaleReportedTokens(convert.CountOpenAITokens(oreq))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"input_tokens": n})
 }

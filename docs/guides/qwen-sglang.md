@@ -123,6 +123,26 @@ values you must keep in sync by hand:
 ```bash
 ANTHROPIC_PROXY_DEFAULT_MODEL=Qwen/Qwen3-Coder-30B-A3B-Instruct   # exactly as /v1/models reports it
 ANTHROPIC_PROXY_CONTEXT_WINDOW=131072                             # same as --context-length
+ANTHROPIC_PROXY_CLIENT_CONTEXT_WINDOW=200000                      # what Claude Code assumes
+```
+
+That third value is easy to overlook and matters as much as the other two. Claude Code
+decides when to compact a conversation from the token counts it is told, and it assumes
+the window of the Claude model ID it thinks it is talking to -- 200000 for the Claude 4
+family. Against a smaller local window it would never compact in time, so the proxy would
+reach its own limit first and start dropping the oldest turns. The client would carry on
+referring to files and decisions that are no longer in the prompt, which is
+indistinguishable from the model losing its memory.
+
+Setting `CLIENT_CONTEXT_WINDOW` scales reported input counts by
+`CLIENT_CONTEXT_WINDOW / CONTEXT_WINDOW`, so the client's own compaction triggers just
+before the proxy would have to trim. Trimming remains as a backstop rather than the
+routine mechanism.
+
+Set it for a text-only model as well:
+
+```bash
+ANTHROPIC_PROXY_DROP_IMAGES=1     # Qwen2.5-Coder and Qwen3-Coder cannot accept images
 ```
 
 Then:
@@ -236,7 +256,10 @@ working; fix the server flags anyway, since the net costs quality and latency.
 | Tool runs with no arguments | Malformed JSON arguments from the model | Already repaired by the proxy; check logs for `discarded malformed tool call` |
 | Model repeats its tool call as fenced JSON instead of using the result | `tool_choice` absent from the request | Fixed in the proxy: `tool_choice` now defaults to `"auto"` whenever tools are present |
 | Upstream 500 only on turns that replay a tool call | Assistant message sent with no `content` key | Fixed in the proxy: `content` is always sent, even alongside `tool_calls` |
-| One GPU full, one idle | Missing `--tp 2` | Add `--tp 2 --enable-expert-parallel` |
+| One GPU full, one idle | Missing `--tp 2` | Add `--tp 2` (plus `--enable-expert-parallel` for MoE models) |
+| Model forgets things although the window is set | `CLIENT_CONTEXT_WINDOW` unset, so the client never compacts | Set it to the window the client assumes, normally 200000 |
+| Turn fails whenever the model server restarts | Retries disabled | `ANTHROPIC_PROXY_UPSTREAM_RETRIES=2` (the default) |
+| Pasting a screenshot fails the request | Text-only model sent an image part | `ANTHROPIC_PROXY_DROP_IMAGES=1` |
 
 Run the proxy with `ANTHROPIC_PROXY_LOG_LEVEL=debug` while bringing up a new model. It
 logs the resolved upstream model, tool count, and any history trimming for each request.

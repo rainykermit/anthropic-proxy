@@ -96,6 +96,10 @@ func LogStartupConfig(logger *logging.Logger, cfg *config.Config) {
 		"context_window", cfg.ContextWindow,
 		"context_reserve", cfg.ContextReserve,
 		"max_output_tokens", cfg.MaxOutputTokens,
+		"client_context_window", cfg.ClientContextWindow,
+		"token_report_scale", cfg.TokenReportScale(),
+		"upstream_retries", cfg.UpstreamRetries,
+		"drop_images", cfg.DropImages,
 		"strip_reasoning", cfg.StripReasoningEnabled(),
 		"emit_thinking", cfg.EmitThinkingEnabled(),
 		"recover_text_tool_calls", cfg.RecoverTextToolCallsEnabled(),
@@ -107,6 +111,11 @@ func LogStartupConfig(logger *logging.Logger, cfg *config.Config) {
 	}
 	if cfg.ContextWindow == 0 {
 		logger.Warn("no context window configured; long sessions may fail upstream once the transcript outgrows the model")
+	} else if cfg.ClientContextWindow == 0 {
+		// Without this the client budgets against the window it assumes the model has,
+		// so it never compacts, and the proxy quietly drops turns the client still
+		// believes are present.
+		logger.Warn("ANTHROPIC_PROXY_CLIENT_CONTEXT_WINDOW is unset; the client will not know the real window and history may be trimmed without it compacting first")
 	}
 	if cfg.ListenAddr != "" && cfg.ExpectedClientKey == "" && !isLoopbackListen(cfg.ListenAddr) {
 		logger.Warn("listening beyond loopback without a client key; set ANTHROPIC_PROXY_CLIENT_KEY")

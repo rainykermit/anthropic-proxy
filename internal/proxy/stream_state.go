@@ -31,6 +31,10 @@ type streamState struct {
 	recoveredToolSeq   int
 	malformedToolCalls []string
 
+	// tokenScale inflates reported input token counts so a client sizing its transcript
+	// for a larger context window compacts at the right point for this model.
+	tokenScale float64
+
 	inputTokens       int
 	outputTokens      int
 	cacheReadTokens   int
@@ -41,7 +45,7 @@ type streamState struct {
 }
 
 // newStreamState initializes Anthropic SSE stream state for one upstream streaming response.
-func newStreamState(w http.ResponseWriter, messageID, model string, inputTokens int, fallbackToolNames []string) (*streamState, error) {
+func newStreamState(w http.ResponseWriter, messageID, model string, inputTokens int, fallbackToolNames []string, tokenScale float64) (*streamState, error) {
 	f, ok := w.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming unsupported")
@@ -57,6 +61,7 @@ func newStreamState(w http.ResponseWriter, messageID, model string, inputTokens 
 		usedToolIDs:       map[string]bool{},
 		inputTokens:       inputTokens,
 		currentBlockType:  "",
+		tokenScale:        tokenScale,
 	}, nil
 }
 
@@ -98,15 +103,23 @@ func (s *streamState) emitMessageStart() error {
 func (s *streamState) usageMap(includeInput bool) map[string]any {
 	usage := map[string]any{"output_tokens": s.outputTokens}
 	if includeInput {
-		usage["input_tokens"] = s.inputTokens
+		usage["input_tokens"] = s.scaled(s.inputTokens)
 	}
 	if s.cacheCreateTokens > 0 {
-		usage["cache_creation_input_tokens"] = s.cacheCreateTokens
+		usage["cache_creation_input_tokens"] = s.scaled(s.cacheCreateTokens)
 	}
 	if s.cacheReadTokens > 0 {
-		usage["cache_read_input_tokens"] = s.cacheReadTokens
+		usage["cache_read_input_tokens"] = s.scaled(s.cacheReadTokens)
 	}
 	return usage
+}
+
+// scaled applies the configured reporting scale to one input-side token count.
+func (s *streamState) scaled(n int) int {
+	if s.tokenScale <= 1 || n <= 0 {
+		return n
+	}
+	return int(float64(n) * s.tokenScale)
 }
 
 // closeCurrentBlock emits content_block_stop for the currently open block.

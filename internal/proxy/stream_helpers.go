@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -14,16 +13,9 @@ import (
 )
 
 // openUpstreamStream creates and sends the OpenAI-compatible SSE request.
-func (p *Proxy) openUpstreamStream(ctx context.Context, oreq *convert.OpenAIRequest) (*http.Response, error) {
+func (p *Proxy) openUpstreamStream(ctx context.Context, oreq *convert.OpenAIRequest, reqID uint64) (*http.Response, error) {
 	reqBytes, _ := json.Marshal(oreq)
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", p.cfg.UpstreamURL, bytes.NewReader(reqBytes))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	setUpstreamAuthHeader(httpReq, p.cfg.UpstreamKey)
-	httpReq.Header.Set("Accept", "text/event-stream")
-	return p.client.Do(httpReq)
+	return p.doUpstream(ctx, reqBytes, true, reqID)
 }
 
 // writeUpstreamStreamError forwards upstream stream failures as Anthropic-style errors.

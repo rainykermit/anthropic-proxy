@@ -148,7 +148,7 @@ func (p *Proxy) handleXMLStream(w http.ResponseWriter, ctx context.Context, areq
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 
-	resp, err := p.openUpstreamStream(ctx, oreq)
+	resp, err := p.openUpstreamStream(ctx, oreq, reqID)
 	if err != nil {
 		p.errorf("[#%d] upstream xml stream request failed: %v", reqID, err)
 		anthropic.WriteError(w, http.StatusBadGateway, "api_error", "upstream: "+err.Error())
@@ -163,7 +163,7 @@ func (p *Proxy) handleXMLStream(w http.ResponseWriter, ctx context.Context, areq
 	prepareSSEResponse(w)
 
 	messageID := "msg_" + convert.RandomID()
-	stream, err := newStreamState(w, messageID, areq.Model, inputTokens, requestToolNames(areq.Tools))
+	stream, err := newStreamState(w, messageID, areq.Model, inputTokens, requestToolNames(areq.Tools), p.cfg.TokenReportScale())
 	if err != nil {
 		p.errorf("[#%d] xml stream init: %v", reqID, err)
 		return

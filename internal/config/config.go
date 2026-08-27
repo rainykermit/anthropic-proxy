@@ -46,6 +46,23 @@ type Config struct {
 	ContextWindow   int
 	ContextReserve  int
 
+	// ClientContextWindow is the window size the client believes the model has. Claude
+	// Code sizes its transcript for Anthropic models and decides when to compact from
+	// the token counts it is told. Pointed at a smaller local model it would never
+	// compact in time, and the proxy would silently drop history the client still
+	// believes is present. Setting this scales reported input token counts so the
+	// client's own compaction triggers at the right real-world point.
+	ClientContextWindow int
+
+	// UpstreamRetries is how many times a failed upstream attempt is retried before the
+	// request is failed. Local model servers are commonly supervised with automatic
+	// restarts, and a retry rides over one instead of killing the user's turn.
+	UpstreamRetries int
+
+	// DropImages replaces image content with a text placeholder. Text-only models reject
+	// image parts outright, which turns a pasted screenshot into a hard request failure.
+	DropImages bool
+
 	// Response repair. These two default to enabled, so they are tri-state pointers:
 	// a nil value means "unset, use the safe default". A plain bool would make the Go
 	// zero value silently disable sanitizing for any Config not built by Load.
@@ -93,6 +110,9 @@ const (
 	envContextWindow   = envPrefix + "CONTEXT_WINDOW"
 	envContextReserve  = envPrefix + "CONTEXT_RESERVE"
 
+	envClientContextWindow  = envPrefix + "CLIENT_CONTEXT_WINDOW"
+	envUpstreamRetries      = envPrefix + "UPSTREAM_RETRIES"
+	envDropImages           = envPrefix + "DROP_IMAGES"
 	envStripReasoning       = envPrefix + "STRIP_REASONING"
 	envEmitThinking         = envPrefix + "EMIT_THINKING"
 	envRecoverTextToolCalls = envPrefix + "RECOVER_TEXT_TOOL_CALLS"
@@ -142,6 +162,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault(envEmitThinking, false)
 	v.SetDefault(envRecoverTextToolCalls, true)
 	v.SetDefault(envContextReserve, 4096)
+	v.SetDefault(envUpstreamRetries, 2)
+	v.SetDefault(envDropImages, false)
 	v.SetDefault(envDefaultOpusModel, anthropic.DefaultOpusModel)
 	v.SetDefault(envDefaultSonnetModel, anthropic.DefaultSonnetModel)
 	v.SetDefault(envDefaultHaikuModel, anthropic.DefaultHaikuModel)
@@ -174,6 +196,19 @@ func getInt(v *viper.Viper, k string, d int) int {
 	return n
 }
 
+// getNonNegativeInt parses an integer config value that may legitimately be zero,
+// which getInt cannot express because it treats zero as unset.
+func getNonNegativeInt(v *viper.Viper, k string, d int) int {
+	if !v.IsSet(k) {
+		return d
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v.GetString(k)))
+	if err != nil || n < 0 {
+		return d
+	}
+	return n
+}
+
 // getPositiveInt64 parses a positive int64 config value with a default fallback.
 func getPositiveInt64(v *viper.Viper, k string, d int64) int64 {
 	if !v.IsSet(k) {
@@ -184,6 +219,33 @@ func getPositiveInt64(v *viper.Viper, k string, d int64) int64 {
 		return d
 	}
 	return n
+}
+
+// TokenReportScale returns the factor by which reported input token counts are
+// multiplied so that a client sizing its transcript for a larger window compacts at the
+// right point for the model actually serving it. It returns 1 when scaling is not
+// configured or would shrink the reported count.
+func (c *Config) TokenReportScale() float64 {
+	if c == nil || c.ClientContextWindow <= 0 || c.ContextWindow <= 0 {
+		return 1
+	}
+	scale := float64(c.ClientContextWindow) / float64(c.ContextWindow)
+	if scale < 1 {
+		return 1
+	}
+	return scale
+}
+
+// ScaleReportedTokens applies TokenReportScale to one input-side token count.
+func (c *Config) ScaleReportedTokens(n int) int {
+	if n <= 0 {
+		return n
+	}
+	scale := c.TokenReportScale()
+	if scale == 1 {
+		return n
+	}
+	return int(float64(n) * scale)
 }
 
 // boolPtr returns a pointer to b, marking a tri-state flag as explicitly set.
@@ -296,6 +358,10 @@ func load(v *viper.Viper) (*Config, error) {
 		MaxOutputTokens: getInt(v, envMaxOutputTokens, 0),
 		ContextWindow:   getInt(v, envContextWindow, 0),
 		ContextReserve:  getInt(v, envContextReserve, 4096),
+
+		ClientContextWindow: getInt(v, envClientContextWindow, 0),
+		UpstreamRetries:     getNonNegativeInt(v, envUpstreamRetries, 2),
+		DropImages:          getBool(v, envDropImages, false),
 
 		StripReasoning:       boolPtr(getBool(v, envStripReasoning, true)),
 		EmitThinking:         getBool(v, envEmitThinking, false),

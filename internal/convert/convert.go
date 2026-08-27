@@ -136,7 +136,7 @@ func appendSystemMessage(o *OpenAIRequest, a *anthropic.Request, cfg *config.Con
 // appendConvertedMessages converts each Anthropic message while preserving request order.
 func appendConvertedMessages(o *OpenAIRequest, a *anthropic.Request, cfg *config.Config, toolFormat string, toolIDs *toolIDContext) error {
 	for i, m := range a.Messages {
-		msgs, err := convertMessage(m, cfg.ForwardCacheControl, toolFormat, toolIDs)
+		msgs, err := convertMessage(m, cfg, toolFormat, toolIDs)
 		if err != nil {
 			return fmt.Errorf("message[%d]: %w", i, err)
 		}
@@ -546,7 +546,9 @@ func (c *toolIDContext) uniqueID() string {
 }
 
 // convertMessage converts one Anthropic message into one or more OpenAI-compatible messages.
-func convertMessage(m anthropic.Message, forwardCacheControl bool, toolFormat string, toolIDs *toolIDContext) ([]OpenAIMessage, error) {
+func convertMessage(m anthropic.Message, cfg *config.Config, toolFormat string, toolIDs *toolIDContext) ([]OpenAIMessage, error) {
+	forwardCacheControl := cfg != nil && cfg.ForwardCacheControl
+	dropImages := cfg != nil && cfg.DropImages
 	var asString string
 	if err := json.Unmarshal(m.Content, &asString); err == nil {
 		if m.Role == "assistant" && isAssistantPrefill(asString) {
@@ -566,9 +568,9 @@ func convertMessage(m anthropic.Message, forwardCacheControl bool, toolFormat st
 	}
 
 	if toolFormat == config.ToolFormatXML {
-		return convertUserBlocksXML(blocks), nil
+		return convertUserBlocksXML(blocks, dropImages), nil
 	}
-	return convertUserBlocksNative(blocks, forwardCacheControl, toolIDs), nil
+	return convertUserBlocksNative(blocks, forwardCacheControl, dropImages, toolIDs), nil
 }
 
 // convertAssistantBlocks converts Anthropic assistant content blocks into a single OpenAI assistant message.
@@ -630,10 +632,15 @@ func convertAssistantBlocks(blocks []anthropic.Block, toolFormat string, toolIDs
 }
 
 // hasNativeStructuredContent reports whether the user message needs OpenAI content parts.
-func hasNativeStructuredContent(blocks []anthropic.Block, forwardCacheControl bool) bool {
+func hasNativeStructuredContent(blocks []anthropic.Block, forwardCacheControl, dropImages bool) bool {
 	for _, b := range blocks {
 		switch b.Type {
-		case "image", "document":
+		case "image":
+			// A dropped image becomes plain text, so it needs no structured parts.
+			if !dropImages {
+				return true
+			}
+		case "document":
 			return true
 		case "text":
 			if forwardCacheControl && len(b.CacheControl) > 0 {
@@ -650,21 +657,23 @@ type nativeUserAccumulator struct {
 	userPlainText       strings.Builder
 	hasStructured       bool
 	forwardCacheControl bool
+	dropImages          bool
 	toolIDs             *toolIDContext
 }
 
 // newNativeUserAccumulator creates per-message state for splitting user content around tool results.
-func newNativeUserAccumulator(blocks []anthropic.Block, forwardCacheControl bool, toolIDs *toolIDContext) *nativeUserAccumulator {
+func newNativeUserAccumulator(blocks []anthropic.Block, forwardCacheControl, dropImages bool, toolIDs *toolIDContext) *nativeUserAccumulator {
 	return &nativeUserAccumulator{
-		hasStructured:       hasNativeStructuredContent(blocks, forwardCacheControl),
+		hasStructured:       hasNativeStructuredContent(blocks, forwardCacheControl, dropImages),
 		forwardCacheControl: forwardCacheControl,
+		dropImages:          dropImages,
 		toolIDs:             toolIDs,
 	}
 }
 
 // convertUserBlocksNative converts Anthropic user blocks into OpenAI content parts and tool-result messages.
-func convertUserBlocksNative(blocks []anthropic.Block, forwardCacheControl bool, toolIDs *toolIDContext) []OpenAIMessage {
-	acc := newNativeUserAccumulator(blocks, forwardCacheControl, toolIDs)
+func convertUserBlocksNative(blocks []anthropic.Block, forwardCacheControl, dropImages bool, toolIDs *toolIDContext) []OpenAIMessage {
+	acc := newNativeUserAccumulator(blocks, forwardCacheControl, dropImages, toolIDs)
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
@@ -718,8 +727,13 @@ func (a *nativeUserAccumulator) appendTextBlock(b anthropic.Block) {
 	a.appendText(b.Text, b.CacheControl)
 }
 
-// appendImageBlock maps Anthropic image sources onto OpenAI image_url parts.
+// appendImageBlock maps Anthropic image sources onto OpenAI image_url parts, or replaces
+// them with a text placeholder when the upstream model cannot accept images.
 func (a *nativeUserAccumulator) appendImageBlock(b anthropic.Block) {
+	if a.dropImages {
+		a.appendText(imagePlaceholder, nil)
+		return
+	}
 	if b.Source == nil {
 		return
 	}
@@ -775,7 +789,7 @@ func (a *nativeUserAccumulator) appendFallbackBlock(b anthropic.Block) {
 }
 
 // convertUserBlocksXML converts Anthropic user blocks into plain text for XML tool fallback mode.
-func convertUserBlocksXML(blocks []anthropic.Block) []OpenAIMessage {
+func convertUserBlocksXML(blocks []anthropic.Block, dropImages bool) []OpenAIMessage {
 	parts := []string{}
 	for _, b := range blocks {
 		switch b.Type {
@@ -788,7 +802,9 @@ func convertUserBlocksXML(blocks []anthropic.Block) []OpenAIMessage {
 		case "document":
 			parts = append(parts, documentText(b))
 		case "image":
-			if b.Source != nil {
+			if dropImages {
+				parts = append(parts, imagePlaceholder)
+			} else if b.Source != nil {
 				if url := sourceURL(b.Source); url != "" {
 					parts = append(parts, "[Image: "+url+"]")
 				}
@@ -806,6 +822,11 @@ func convertUserBlocksXML(blocks []anthropic.Block) []OpenAIMessage {
 	c, _ := json.Marshal(content)
 	return []OpenAIMessage{{Role: "user", Content: c}}
 }
+
+// imagePlaceholder stands in for image content that a text-only model cannot accept.
+// Telling the model an image was present, rather than dropping it silently, lets it say
+// it cannot see the image instead of confidently answering about nothing.
+const imagePlaceholder = "[An image was provided here, but this model cannot process images. Ask the user to describe it in words.]"
 
 // addCacheControl attaches cache_control to a structured content part when passthrough is enabled.
 func addCacheControl(part map[string]any, raw json.RawMessage, forward bool) {

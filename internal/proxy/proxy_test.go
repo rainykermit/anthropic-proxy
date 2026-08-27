@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1498,5 +1499,171 @@ func TestStreamNamesUnnamedToolCallWhenOnlyOneToolOffered(t *testing.T) {
 	}
 	if !strings.Contains(got, `"stop_reason":"tool_use"`) {
 		t.Fatalf("stop reason = not tool_use:\n%s", got)
+	}
+}
+
+// TestUpstreamRetriesTransientFailure verifies a request survives an upstream restart.
+// Both the model server and the proxy are commonly supervised with automatic restarts,
+// so a momentary 503 must not end the user's turn.
+func TestUpstreamRetriesTransientFailure(t *testing.T) {
+	var attempts int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&attempts, 1) <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("still starting up"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"chatcmpl-1","choices":[{"index":0,"message":{"content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	cfg.UpstreamRetries = 2
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/messages", "application/json", strings.NewReader(
+		`{"model":"claude-sonnet","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body = %s (attempts=%d)", resp.StatusCode, body, atomic.LoadInt32(&attempts))
+	}
+	if !strings.Contains(string(body), "recovered") {
+		t.Fatalf("body = %s", body)
+	}
+	if got := atomic.LoadInt32(&attempts); got != 3 {
+		t.Fatalf("attempts = %d, want exactly 3", got)
+	}
+}
+
+// With retries disabled exactly one request must be issued, even on a retryable status.
+func TestUpstreamMakesOneRequestWhenRetriesDisabled(t *testing.T) {
+	var attempts int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attempts, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	cfg.UpstreamRetries = 0
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/messages", "application/json", strings.NewReader(
+		`{"model":"claude-sonnet","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.ReadAll(resp.Body)
+
+	if got := atomic.LoadInt32(&attempts); got != 1 {
+		t.Fatalf("attempts = %d, want exactly 1 when retries are disabled", got)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want the upstream status forwarded", resp.StatusCode)
+	}
+}
+
+// A 4xx means the request itself is wrong, so replaying it would fail identically.
+func TestUpstreamDoesNotRetryClientErrors(t *testing.T) {
+	var attempts int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attempts, 1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"context length exceeded"}}`))
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	cfg.UpstreamRetries = 3
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/messages", "application/json", strings.NewReader(
+		`{"model":"claude-sonnet","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.ReadAll(resp.Body)
+
+	if got := atomic.LoadInt32(&attempts); got != 1 {
+		t.Fatalf("attempts = %d, want exactly 1 for a 4xx", got)
+	}
+}
+
+// TestReportedTokensScaleToClientWindow verifies the client is told token counts on the
+// scale of the window it believes it has, so its own compaction triggers before the proxy
+// has to start silently discarding history.
+func TestReportedTokensScaleToClientWindow(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"chatcmpl-1","choices":[{"index":0,"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10000,"completion_tokens":5}}`)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	cfg.ContextWindow = 65536
+	cfg.ClientContextWindow = 200000
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/messages", "application/json", strings.NewReader(
+		`{"model":"claude-sonnet","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	var out struct {
+		Usage struct {
+			InputTokens int `json:"input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	// 10000 real tokens is 15.3% of 65536, which is 30517 on a 200000 scale.
+	if out.Usage.InputTokens < 30000 || out.Usage.InputTokens > 31000 {
+		t.Fatalf("input_tokens = %d, want ~30517 so the client compacts at the right point", out.Usage.InputTokens)
+	}
+}
+
+// Without a configured client window the real counts must be reported untouched.
+func TestReportedTokensUnscaledByDefault(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"chatcmpl-1","choices":[{"index":0,"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10000,"completion_tokens":5}}`)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	cfg.ContextWindow = 65536
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/messages", "application/json", strings.NewReader(
+		`{"model":"claude-sonnet","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `"input_tokens":10000`) {
+		t.Fatalf("expected unscaled counts, got %s", body)
 	}
 }

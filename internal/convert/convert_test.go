@@ -117,7 +117,7 @@ func TestConvertToolResult(t *testing.T) {
 			{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"tool text"}]},
 			{"type":"text","text":"after"}
 		]`),
-	}, false, config.ToolFormatNative, newToolIDContext())
+	}, &config.Config{}, config.ToolFormatNative, newToolIDContext())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,5 +507,56 @@ func TestFinishReason(t *testing.T) {
 				t.Fatalf("FinishReason() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestDropImagesReplacesImageWithPlaceholder verifies that a text-only upstream receives
+// a readable note instead of an image part, which it would otherwise reject outright.
+func TestDropImagesReplacesImageWithPlaceholder(t *testing.T) {
+	req := &anthropic.Request{
+		Model:     "claude",
+		MaxTokens: 64,
+		Messages: []anthropic.Message{{
+			Role: "user",
+			Content: json.RawMessage(`[
+				{"type":"text","text":"what is in this screenshot?"},
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}
+			]`),
+		}},
+	}
+	cfg := &config.Config{DefaultModel: "m", ForceModel: true, ToolFormat: config.ToolFormatNative, DropImages: true}
+	got, err := ToOpenAI(req, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw := string(got.Messages[len(got.Messages)-1].Content)
+	if strings.Contains(raw, "image_url") || strings.Contains(raw, "base64") {
+		t.Fatalf("image content survived dropping: %s", raw)
+	}
+	if !strings.Contains(raw, "cannot process images") {
+		t.Fatalf("no placeholder explaining the omission: %s", raw)
+	}
+}
+
+// With dropping disabled the image must still reach a vision-capable upstream intact.
+func TestImagesArePassedThroughByDefault(t *testing.T) {
+	req := &anthropic.Request{
+		Model:     "claude",
+		MaxTokens: 64,
+		Messages: []anthropic.Message{{
+			Role: "user",
+			Content: json.RawMessage(`[
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}
+			]`),
+		}},
+	}
+	cfg := &config.Config{DefaultModel: "m", ForceModel: true, ToolFormat: config.ToolFormatNative}
+	got, err := ToOpenAI(req, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got.Messages[0].Content), "image_url") {
+		t.Fatalf("image was not forwarded: %s", got.Messages[0].Content)
 	}
 }
