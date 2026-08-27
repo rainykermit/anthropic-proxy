@@ -41,7 +41,33 @@ Quantization on 2x24GB:
 | 4-bit AWQ | ~17GB | Fits easily and leaves room for very long context, but quantization authors warn this MoE loses noticeable quality at 4-bit. Use if you need the headroom. |
 | BF16 | ~60GB | Does not fit. |
 
-## 3. Launch the server
+## 3. Fetch the weights first
+
+Download before changing the service. The unit uses `Restart=always`, so a model path that
+does not resolve produces a crash loop rather than a clear error, and the failure is much
+easier to read from a download command.
+
+```bash
+hf download QuantTrio/Qwen3-Coder-30B-A3B-Instruct-AWQ --dry-run   # inspect first
+hf download QuantTrio/Qwen3-Coder-30B-A3B-Instruct-AWQ
+```
+
+Files land in `~/.cache/huggingface/hub/`. Mount that directory into the container and
+SGLang resolves the model by repo id, so no path inside the unit needs to change when you
+switch models.
+
+Two notes. Older `huggingface_hub` documentation shows a `--local-dir-use-symlinks` flag;
+it has been removed, and the default cache behaviour is what you want here anyway. And
+check the size before committing to a download: the full-precision
+`Qwen/Qwen3-Coder-30B-A3B-Instruct` is 61 GB and does not fit in 48 GB of VRAM, while the
+4-bit AWQ build is under 17 GB.
+
+```bash
+curl -s "https://huggingface.co/api/models/REPO_ID?blobs=true" \
+  | python3 -c "import json,sys; d=json.load(sys.stdin); print(f\"{sum(f.get('size') or 0 for f in d['siblings'])/1e9:.1f} GB\")"
+```
+
+## 4. Launch the server
 
 ```bash
 python -m sglang.launch_server \
@@ -115,7 +141,7 @@ The vLLM equivalent uses `--max-model-len` instead of `--context-length`,
 `--tensor-parallel-size` instead of `--tp`, and additionally requires
 `--enable-auto-tool-choice` alongside `--tool-call-parser`.
 
-## 4. Point the proxy at it
+## 5. Point the proxy at it
 
 Copy `.env.example` to `.env`. Its defaults already match the command above. The two
 values you must keep in sync by hand:
@@ -151,7 +177,7 @@ Then:
 make build && ./anthropic-proxy serve
 ```
 
-## 5. Point Claude Code at the proxy
+## 6. Point Claude Code at the proxy
 
 ```bash
 export ANTHROPIC_BASE_URL=http://your-server:8787
@@ -193,7 +219,7 @@ sudo tr '\0' '\n' < /proc/$(systemctl show -p MainPID --value anthropic-proxy)/e
 `./scripts/diagnose-backend.sh` performs both of these checks automatically and warns when
 the file you edited is not the configuration in force.
 
-## 6. Verify the whole path before trusting it
+## 7. Verify the whole path before trusting it
 
 `diagnose-backend.sh` checks the model server. This checks the assembled system the way
 Claude Code will actually use it:
