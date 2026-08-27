@@ -75,6 +75,16 @@ run "7. tool result, arguments as an OBJECT not a string" "[$USER,$ASSISTANT_OBJ
 # the model on the turn that should simply read the result and answer.
 run "8. tool result, arguments as object, no tools resent" "[$USER,$ASSISTANT_OBJECT_ARGS,$TOOL_RESULT]" ',"tool_choice":"none"'
 
+# Variant 8 changed two things at once: it dropped the tools AND forbade calling one.
+# These isolate which mattered, and whether instruction alone is enough. A client such as
+# Claude Code must keep its tools available on every turn, so a fix that works only by
+# removing them is not usable.
+SYSTEM_PLAIN='{"role":"system","content":"You are a helpful coding assistant with access to tools."}'
+SYSTEM_STRICT='{"role":"system","content":"You are a helpful coding assistant with access to tools. When a tool result is provided, you MUST answer the user directly using that result. Do NOT call the same tool again. Do NOT output JSON or code fences. Reply in plain prose."}'
+
+run "9. tools kept, tool_choice auto, plain system prompt" "[$SYSTEM_PLAIN,$USER,$ASSISTANT_EMPTY_CONTENT,$TOOL_RESULT]" ',"tool_choice":"auto"'
+run "10. tools kept, strict system prompt telling it to answer" "[$SYSTEM_STRICT,$USER,$ASSISTANT_EMPTY_CONTENT,$TOOL_RESULT]" ',"tool_choice":"auto"'
+
 cat <<'NOTE'
 
 Reading the result:
@@ -90,4 +100,11 @@ Then, among the runs that return HTTP 200, read the assistant text in each:
   ```json fence but 7 answers correctly, the chat template is double-encoding the
   arguments string and the proxy should send arguments as an object for this backend.
   If 8 is the only correct one, resending the tool list is derailing the model.
+
+Variants 9 and 10 decide what happens next:
+  10 answers correctly  -> instruction is enough. The proxy can append that guidance to
+                           the system prompt, and this model stays usable.
+  9 and 10 both fail    -> the model keeps re-calling its tools no matter how it is told
+                           not to. That is a capability ceiling, not a configuration
+                           problem, and the fix is a larger model.
 NOTE

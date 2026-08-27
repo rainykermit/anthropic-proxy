@@ -6,15 +6,27 @@ import (
 	"strings"
 )
 
-const (
-	textToolCallOpen  = "<tool_call>"
-	textToolCallClose = "</tool_call>"
-)
+// Markers that delimit a tool call emitted as plain text. Different runtimes and chat
+// templates use different ones, and a model will fall back to a format it saw in training
+// whenever the server's parser fails to capture its preferred one.
+var textToolCallMarkers = []struct{ open, close string }{
+	{"<tool_call>", "</tool_call>"},
+	{"<function_call>", "</function_call>"},
+}
 
 var (
 	// Qwen3-Coder emits nested pseudo-XML rather than JSON inside <tool_call>.
 	qwenFunctionPattern  = regexp.MustCompile(`(?s)<function\s*=\s*([^>\s]+)\s*>(.*?)</function\s*>`)
 	qwenParameterPattern = regexp.MustCompile(`(?s)<parameter\s*=\s*([^>\s]+)\s*>(.*?)</parameter\s*>`)
+
+	// Qwen2.5 falls back to a fully nested XML form when its tool parser does not engage:
+	//   <function_call><name>read_file</name><arguments><path>/x</path></arguments></function_call>
+	xmlNameElement      = regexp.MustCompile(`(?s)<name\s*>(.*?)</name\s*>`)
+	xmlArgumentsElement = regexp.MustCompile(`(?s)<arguments\s*>(.*?)</arguments\s*>`)
+	// Go's regexp engine has no backreferences, so the closing tag is matched loosely
+	// rather than against the captured name. Argument elements are flat scalars, so a
+	// non-greedy match to the next closing tag is exact in practice.
+	xmlChildElement = regexp.MustCompile(`(?s)<([A-Za-z_][\w.-]*)\s*>(.*?)</[A-Za-z_][\w.-]*\s*>`)
 )
 
 // TextToolCall is a tool invocation recovered from the model's plain text output.
@@ -33,6 +45,8 @@ type TextToolCall struct {
 type TextToolCallExtractor struct {
 	enabled bool
 	inCall  bool
+	// closer is the terminator for the marker that opened the call currently being read.
+	closer  string
 	pending string
 }
 
@@ -67,13 +81,18 @@ func (e *TextToolCallExtractor) drain(final bool) (string, []TextToolCall) {
 	var visible strings.Builder
 	var calls []TextToolCall
 
+	openMarkers := make([]string, 0, len(textToolCallMarkers))
+	for _, m := range textToolCallMarkers {
+		openMarkers = append(openMarkers, m.open)
+	}
+
 	for {
 		if e.inCall {
-			idx := strings.Index(e.pending, textToolCallClose)
+			idx := strings.Index(e.pending, e.closer)
 			if idx < 0 {
 				if final {
 					// Unterminated block: surface the raw text rather than dropping it.
-					visible.WriteString(textToolCallOpen + e.pending)
+					visible.WriteString(e.pending)
 					e.pending = ""
 					e.inCall = false
 				}
@@ -82,22 +101,27 @@ func (e *TextToolCallExtractor) drain(final bool) (string, []TextToolCall) {
 			if call, ok := parseTextToolCall(e.pending[:idx]); ok {
 				calls = append(calls, call)
 			}
-			e.pending = e.pending[idx+len(textToolCallClose):]
+			e.pending = e.pending[idx+len(e.closer):]
 			e.inCall = false
 			continue
 		}
 
-		idx := strings.Index(e.pending, textToolCallOpen)
+		idx, marker := firstIndexOfAny(e.pending, openMarkers)
 		if idx >= 0 {
 			visible.WriteString(e.pending[:idx])
-			e.pending = e.pending[idx+len(textToolCallOpen):]
+			e.pending = e.pending[idx+len(marker):]
 			e.inCall = true
+			for _, m := range textToolCallMarkers {
+				if m.open == marker {
+					e.closer = m.close
+				}
+			}
 			continue
 		}
 
 		hold := 0
 		if !final {
-			hold = longestTagPrefixSuffix(e.pending, []string{textToolCallOpen})
+			hold = longestTagPrefixSuffix(e.pending, openMarkers)
 		}
 		visible.WriteString(e.pending[:len(e.pending)-hold])
 		e.pending = e.pending[len(e.pending)-hold:]
@@ -122,7 +146,39 @@ func parseTextToolCall(body string) (TextToolCall, bool) {
 	if call, ok := parseHermesToolCall(body); ok {
 		return call, true
 	}
-	return parseQwenXMLToolCall(body)
+	if call, ok := parseQwenXMLToolCall(body); ok {
+		return call, true
+	}
+	return parseNestedXMLToolCall(body)
+}
+
+// parseNestedXMLToolCall reads the fully nested XML form, where each argument is its own
+// element inside <arguments>.
+func parseNestedXMLToolCall(body string) (TextToolCall, bool) {
+	nameMatch := xmlNameElement.FindStringSubmatch(body)
+	if nameMatch == nil {
+		return TextToolCall{}, false
+	}
+	name := strings.TrimSpace(nameMatch[1])
+	if name == "" {
+		return TextToolCall{}, false
+	}
+
+	args := map[string]any{}
+	if argsMatch := xmlArgumentsElement.FindStringSubmatch(body); argsMatch != nil {
+		for _, child := range xmlChildElement.FindAllStringSubmatch(argsMatch[1], -1) {
+			key := strings.TrimSpace(child[1])
+			if key != "" {
+				args[key] = strings.TrimSpace(child[2])
+			}
+		}
+	}
+
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return TextToolCall{}, false
+	}
+	return TextToolCall{Name: name, Arguments: encoded}, true
 }
 
 // parseHermesToolCall reads {"name": ..., "arguments": {...}} as emitted by Hermes-style
