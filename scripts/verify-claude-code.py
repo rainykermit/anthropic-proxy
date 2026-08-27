@@ -13,6 +13,7 @@ Standard library only. Usage:
 
 import argparse
 import json
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -173,6 +174,47 @@ def check_health(client):
         r.fail(f"/health returned HTTP {e.code}: {e.read().decode()[:200]}")
     except Exception as e:
         r.fail(f"cannot reach {client.base}: {e}")
+    return r
+
+
+def check_deployed_version(client):
+    """Compare the running binary's version against the checked-out source.
+
+    The proxy is normally run as a supervised service, where rebuilding does not replace
+    the running process. Without this check, "the fix does not work" and "the fix was
+    never deployed" are indistinguishable from the outside, and the second is far more
+    common.
+    """
+    r = Result("Deployed version")
+    try:
+        status, body = client.get("/")
+        running = json.loads(body).get("version", "")
+    except Exception as e:
+        r.fail(f"could not read the running version: {e}")
+        return r
+
+    if not running:
+        r.fail("this build predates runtime version reporting; rebuild and restart the service")
+        return r
+    r.note(f"running: {running}")
+
+    try:
+        expected = subprocess.run(
+            ["git", "describe", "--tags", "--always", "--dirty"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+    except Exception:
+        expected = ""
+
+    if not expected:
+        r.note("not run from a git checkout, so freshness could not be confirmed")
+        return r
+
+    if running != expected:
+        r.fail(f"the running binary is {running} but this checkout is {expected}")
+        r.note("rebuild and restart: make build && sudo systemctl restart anthropic-proxy")
+    else:
+        r.note("matches the checked-out source")
     return r
 
 
@@ -427,6 +469,7 @@ def main():
         report(results)
         return 1
 
+    results.append(check_deployed_version(client))
     results.append(check_models(client))
     results.append(check_non_streaming(client, args.model))
     results.append(check_streaming(client, args.model))

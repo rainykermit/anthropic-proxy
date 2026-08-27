@@ -213,6 +213,10 @@ checks. The ones that matter most:
   This is the agent loop; if it fails, every task stalls after the first step.
 - **Multi-turn memory.** Can the model recall a fact from earlier in the conversation?
   Failure here means history is being lost between the client and the model.
+- **Deployed version.** Does the running binary match the checked-out source? Under a
+  service manager, rebuilding does not replace the running process, so a fix that is
+  merely undeployed looks exactly like a fix that does not work. This check runs first for
+  that reason: treat any other failure as unreliable until it passes.
 
 Run it after every model swap and after any change to `.env`. It is the fastest way to
 tell a model problem from a configuration problem.
@@ -257,6 +261,7 @@ working; fix the server flags anyway, since the net costs quality and latency.
 | Model repeats its tool call as fenced JSON instead of using the result | `tool_choice` absent from the request | Fixed in the proxy: `tool_choice` now defaults to `"auto"` whenever tools are present |
 | Upstream 500 only on turns that replay a tool call | Assistant message sent with no `content` key | Fixed in the proxy: `content` is always sent, even alongside `tool_calls` |
 | One GPU full, one idle | Missing `--tp 2` | Add `--tp 2` (plus `--enable-expert-parallel` for MoE models) |
+| A fix that clearly landed still does not work | Service still running the old binary | `make build && sudo systemctl restart anthropic-proxy`; the Deployed version check catches this |
 | Model forgets things although the window is set | `CLIENT_CONTEXT_WINDOW` unset, so the client never compacts | Set it to the window the client assumes, normally 200000 |
 | Turn fails whenever the model server restarts | Retries disabled | `ANTHROPIC_PROXY_UPSTREAM_RETRIES=2` (the default) |
 | Pasting a screenshot fails the request | Text-only model sent an image part | `ANTHROPIC_PROXY_DROP_IMAGES=1` |

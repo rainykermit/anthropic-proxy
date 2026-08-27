@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"encoding/json"
+
+	"github.com/thomas-illiet/anthropic-proxy/internal/buildinfo"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -90,6 +92,7 @@ func (p *Proxy) Routes() *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"service":                 "anthropic-proxy",
+			"version":                 buildinfo.Version,
 			"upstream":                p.cfg.UpstreamURL,
 			"default_model":           p.cfg.DefaultModel,
 			"tool_format":             p.cfg.ToolFormat,

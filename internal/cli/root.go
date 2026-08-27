@@ -2,13 +2,14 @@ package cli
 
 import (
 	"fmt"
+	"github.com/thomas-illiet/anthropic-proxy/internal/buildinfo"
 	"os"
 
 	"github.com/spf13/cobra"
 )
 
-// version is injected by release builds through -ldflags.
-var version = "dev"
+// version reports the build identity, shared with the HTTP diagnostics endpoint.
+var version = buildinfo.Version
 
 // Execute runs the Cobra command tree and owns process exit behavior.
 func Execute() {

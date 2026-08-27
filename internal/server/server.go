@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thomas-illiet/anthropic-proxy/internal/buildinfo"
 	"github.com/thomas-illiet/anthropic-proxy/internal/config"
 	"github.com/thomas-illiet/anthropic-proxy/internal/logging"
 	"github.com/thomas-illiet/anthropic-proxy/internal/proxy"
@@ -82,6 +83,7 @@ func LogStartupConfig(logger *logging.Logger, cfg *config.Config) {
 	}
 	logger.Info("startup",
 		"service", "anthropic-proxy",
+		"version", buildinfo.Version,
 		"listen", cfg.ListenAddr,
 		"upstream", cfg.UpstreamURL,
 		"default_model", cfg.DefaultModel,

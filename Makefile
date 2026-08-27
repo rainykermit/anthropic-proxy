@@ -3,7 +3,7 @@ SHELL := /bin/bash
 BINARY := anthropic-proxy
 CMD := .
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS := -s -w -X github.com/thomas-illiet/anthropic-proxy/internal/cli.version=$(VERSION)
+LDFLAGS := -s -w -X github.com/thomas-illiet/anthropic-proxy/internal/buildinfo.Version=$(VERSION)
 DIST_DIR := dist/release
 PACKAGE_DIR := dist/package
 COVERAGE_THRESHOLD ?= 75.0
