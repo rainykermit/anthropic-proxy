@@ -165,7 +165,40 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-hr "anthropic-proxy status"
+hr "anthropic-proxy process"
+# A supervised proxy restarts after being killed, and its unit may set environment
+# variables that outrank .env, or run from a directory where .env is never read. Both
+# make configuration edits appear to do nothing.
+PROXY_PID=$( (ss -lntpH 2>/dev/null || true) | grep -oE "pid=[0-9]+" | head -1 | cut -d= -f2)
+if [ -z "$PROXY_PID" ]; then
+  PROXY_PID=$(pgrep -f 'anthropic-proxy serve' 2>/dev/null | head -1)
+fi
+if [ -n "$PROXY_PID" ]; then
+  echo "  pid $PROXY_PID"
+  ps -o pid,ppid,lstart,cmd -p "$PROXY_PID" 2>/dev/null | tail -n +2 | cut -c1-200
+  PROXY_CWD=$(readlink /proc/"$PROXY_PID"/cwd 2>/dev/null)
+  if [ -n "$PROXY_CWD" ]; then
+    if [ -f "$PROXY_CWD/.env" ]; then
+      ok "working directory $PROXY_CWD contains the .env it will read"
+    else
+      warn "working directory is $PROXY_CWD, which has no .env - the file you edited is not being read"
+    fi
+  fi
+  # Environment variables beat the .env file, so any set here are the values in force.
+  ENV_OVERRIDES=$(tr '\0' '\n' < /proc/"$PROXY_PID"/environ 2>/dev/null | grep '^ANTHROPIC_PROXY_')
+  if [ -n "$ENV_OVERRIDES" ]; then
+    warn "environment variables are set on the process and OUTRANK .env:"
+    printf '     %s\n' $ENV_OVERRIDES
+  fi
+  PPID_OF=$(ps -o ppid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ')
+  if [ -n "$PPID_OF" ] && [ "$PPID_OF" = "1" ]; then
+    warn "parent is pid 1: the proxy is supervised and will respawn if killed - stop it via its service manager"
+  fi
+else
+  echo "  no anthropic-proxy process found"
+fi
+
+hr "anthropic-proxy configuration"
 # The proxy publishes its resolved configuration at the root path, which is the quickest
 # way to spot a stale binary or an .env still pointing somewhere else.
 PROXY_INFO=$(curl -s --max-time 5 "http://localhost:${PROXY_PORT}/" 2>/dev/null)
