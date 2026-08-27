@@ -110,6 +110,17 @@ The root command only prints help. The server starts only through `anthropic-pro
 
 Configuration is loaded once at startup from real `ANTHROPIC_PROXY_*` environment variables and an optional `.env` file in the current working directory.
 
+## Verifying a model works
+
+After pointing the proxy at a new model, check that it can actually sustain an agent loop:
+
+```bash
+./scripts/verify-claude-code.py --url http://localhost:8787
+```
+
+See [Running Qwen on SGLang or vLLM](docs/guides/qwen-sglang.md) for server setup and a
+symptom-to-cause table.
+
 ## Documentation
 
 - [Getting Started](docs/getting-started.md)

@@ -123,9 +123,13 @@ func (s *streamState) flushToolCalls() (int, error) {
 		if pending == nil {
 			continue
 		}
-		name := pending.name
-		if name == "" {
-			name = s.fallbackToolName(oaiIdx)
+		name, named := s.resolveToolName(pending.name, oaiIdx)
+		if !named {
+			s.malformedToolCalls = append(s.malformedToolCalls, "<unnamed>")
+			if err := s.emitUnnamedToolNotice(); err != nil {
+				return emitted, err
+			}
+			continue
 		}
 
 		raw := pending.arguments.String()
@@ -164,15 +168,33 @@ func (s *streamState) emitMalformedToolNotice(name, raw string) error {
 	return s.closeCurrentBlock()
 }
 
-// fallbackToolName returns a stable tool name when upstream stream chunks omit one.
-func (s *streamState) fallbackToolName(oaiIdx int) string {
+// resolveToolName determines which tool a call refers to when the upstream stream never
+// sent a name, reporting false when it cannot be known.
+//
+// Guessing by position was actively unsafe. Claude Code offers well over a dozen tools, so
+// picking the one that happens to sit at the same index would invoke an arbitrary tool --
+// running a shell command when the model meant to read a file, for instance. The only
+// unambiguous case is a request offering exactly one tool; otherwise the call is dropped.
+func (s *streamState) resolveToolName(name string, oaiIdx int) (string, bool) {
+	if name != "" {
+		return name, true
+	}
 	if len(s.fallbackToolNames) == 1 {
-		return s.fallbackToolNames[0]
+		return s.fallbackToolNames[0], true
 	}
-	if oaiIdx >= 0 && oaiIdx < len(s.fallbackToolNames) {
-		return s.fallbackToolNames[oaiIdx]
+	return "", false
+}
+
+// emitUnnamedToolNotice tells the client that a nameless tool call was discarded.
+func (s *streamState) emitUnnamedToolNotice() error {
+	if err := s.openTextBlock(); err != nil {
+		return err
 	}
-	return fmt.Sprintf("tool_%d", oaiIdx)
+	notice := "\n[proxy] Discarded a tool call that arrived without a tool name.\n"
+	if err := s.emitTextDelta(notice); err != nil {
+		return err
+	}
+	return s.closeCurrentBlock()
 }
 
 // requestToolNames extracts custom tool names from the original Anthropic request.

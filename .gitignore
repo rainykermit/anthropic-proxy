@@ -10,6 +10,9 @@
 *.test
 *.log
 
+__pycache__/
+*.pyc
+
 coverage.out
 coverage/
 dist/

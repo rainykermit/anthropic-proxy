@@ -862,7 +862,7 @@ func TestStreamProxyRepairsDuplicateAndMissingToolIDs(t *testing.T) {
 			"delta": map[string]any{"tool_calls": []any{
 				map[string]any{"index": 0, "id": "call_dup", "function": map[string]any{"name": "first", "arguments": `{"x":1}`}},
 				map[string]any{"index": 1, "id": "call_dup", "function": map[string]any{"name": "second", "arguments": `{"x":2}`}},
-				map[string]any{"index": 2, "function": map[string]any{"arguments": `{"x":3}`}},
+				map[string]any{"index": 2, "function": map[string]any{"name": "third", "arguments": `{"x":3}`}},
 			}},
 			"finish_reason": "tool_calls",
 		}}, "usage": map[string]any{"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}})
@@ -1422,4 +1422,81 @@ func postStream(t *testing.T, baseURL, body string) string {
 		t.Fatalf("status = %d body = %s", resp.StatusCode, raw)
 	}
 	return string(raw)
+}
+
+// TestStreamDropsUnnamedToolCallWhenAmbiguous verifies that a tool call arriving without a
+// name is discarded rather than matched to a tool by position. Guessing would invoke an
+// arbitrary tool -- running a shell command when the model meant to read a file.
+func TestStreamDropsUnnamedToolCallWhenAmbiguous(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+			"index": 0,
+			"delta": map[string]any{"tool_calls": []any{map[string]any{
+				"index":    0,
+				"id":       "call_noname",
+				"type":     "function",
+				"function": map[string]any{"arguments": `{"path":"/etc/passwd"}`},
+			}}},
+		}}})
+		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+			"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls",
+		}}})
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	got := postStream(t, server.URL, `{"model":"claude-sonnet","max_tokens":32,"stream":true,
+		"tools":[{"name":"read_file","input_schema":{"type":"object"}},{"name":"run_command","input_schema":{"type":"object"}}],
+		"messages":[{"role":"user","content":"hi"}]}`)
+
+	if strings.Contains(got, `"type":"tool_use"`) {
+		t.Fatalf("an unnamed call was matched to a tool by position:\n%s", got)
+	}
+	if !strings.Contains(got, `"stop_reason":"end_turn"`) {
+		t.Fatalf("stop reason should be end_turn after dropping the call:\n%s", got)
+	}
+}
+
+// TestStreamNamesUnnamedToolCallWhenOnlyOneToolOffered verifies the one unambiguous case
+// is still resolved, since there is only one tool the call could possibly refer to.
+func TestStreamNamesUnnamedToolCallWhenOnlyOneToolOffered(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+			"index": 0,
+			"delta": map[string]any{"tool_calls": []any{map[string]any{
+				"index":    0,
+				"id":       "call_noname",
+				"type":     "function",
+				"function": map[string]any{"arguments": `{"path":"/etc/hostname"}`},
+			}}},
+		}}})
+		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+			"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls",
+		}}})
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	got := postStream(t, server.URL, `{"model":"claude-sonnet","max_tokens":32,"stream":true,
+		"tools":[{"name":"read_file","input_schema":{"type":"object"}}],
+		"messages":[{"role":"user","content":"hi"}]}`)
+
+	if !strings.Contains(got, `"name":"read_file"`) {
+		t.Fatalf("the single offered tool should have resolved the call:\n%s", got)
+	}
+	if !strings.Contains(got, `"stop_reason":"tool_use"`) {
+		t.Fatalf("stop reason = not tool_use:\n%s", got)
+	}
 }

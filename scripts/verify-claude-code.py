@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Conformance check for an anthropic-proxy deployment.
+
+Drives the proxy the way Claude Code actually does -- a large system prompt, real tool
+schemas, streaming SSE, and a full tool-result round trip -- and reports which behaviours
+work. Use it after swapping the upstream model to find out whether the new model can
+sustain an agent loop, instead of discovering it mid-session.
+
+Standard library only. Usage:
+
+    ./scripts/verify-claude-code.py [--url http://localhost:8787] [--key KEY] [--verbose]
+"""
+
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.request
+
+# Abbreviated stand-in for the Claude Code system prompt. The point is to make the model
+# work under a realistic instruction load, not to reproduce the text exactly.
+SYSTEM_PROMPT = (
+    "You are a helpful coding assistant operating in a terminal. You have access to tools "
+    "for reading and writing files and running shell commands. Use the tools available to "
+    "you rather than guessing. When you need information from the filesystem, call the "
+    "appropriate tool. Be concise and direct in your responses."
+)
+
+TOOLS = [
+    {
+        "name": "read_file",
+        "description": "Read the contents of a file from the local filesystem.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Absolute path to the file"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "run_command",
+        "description": "Execute a shell command and return its output.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"command": {"type": "string", "description": "The command to run"}},
+            "required": ["command"],
+        },
+    },
+]
+
+# Markup that must never reach the client as assistant text.
+LEAK_MARKERS = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<function=", "<tool_code"]
+
+
+class Result:
+    """One named check with a pass/fail verdict and optional detail lines."""
+
+    def __init__(self, name):
+        self.name = name
+        self.ok = True
+        self.detail = []
+        self.skipped = False
+
+    def fail(self, msg):
+        self.ok = False
+        self.detail.append(msg)
+
+    def note(self, msg):
+        self.detail.append(msg)
+
+    def skip(self, msg):
+        self.skipped = True
+        self.detail.append(msg)
+
+
+class Client:
+    def __init__(self, base_url, api_key, timeout, verbose):
+        self.base = base_url.rstrip("/")
+        self.key = api_key
+        self.timeout = timeout
+        self.verbose = verbose
+
+    def _request(self, path, payload=None, method="GET"):
+        url = self.base + path
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("content-type", "application/json")
+        req.add_header("x-api-key", self.key)
+        req.add_header("anthropic-version", "2023-06-01")
+        return urllib.request.urlopen(req, timeout=self.timeout)
+
+    def get(self, path):
+        with self._request(path) as resp:
+            body = resp.read().decode()
+        return resp.status, body
+
+    def post(self, path, payload):
+        with self._request(path, payload, "POST") as resp:
+            body = resp.read().decode()
+        return resp.status, body
+
+    def stream(self, payload):
+        """POST a streaming request and return the parsed (event, data) pairs."""
+        payload = dict(payload, stream=True)
+        events = []
+        with self._request("/v1/messages", payload, "POST") as resp:
+            event = None
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").rstrip("\n")
+                if line.startswith("event:"):
+                    event = line.split(":", 1)[1].strip()
+                elif line.startswith("data:"):
+                    chunk = line.split(":", 1)[1].strip()
+                    if chunk and chunk != "[DONE]":
+                        try:
+                            events.append((event, json.loads(chunk)))
+                        except json.JSONDecodeError:
+                            events.append((event, {"_unparsed": chunk}))
+        if self.verbose:
+            for ev, data in events:
+                print(f"    {ev}: {json.dumps(data)[:160]}", file=sys.stderr)
+        return events
+
+
+def collect(events):
+    """Reduce a stream into the assistant text, tool calls, and terminal stop reason."""
+    text_parts, thinking_parts = [], []
+    tools, blocks = {}, {}
+    stop_reason = None
+
+    for event, data in events:
+        if event == "content_block_start":
+            idx = data.get("index")
+            block = data.get("content_block", {})
+            blocks[idx] = block.get("type")
+            if block.get("type") == "tool_use":
+                tools[idx] = {"name": block.get("name"), "id": block.get("id"), "args": ""}
+        elif event == "content_block_delta":
+            idx = data.get("index")
+            delta = data.get("delta", {})
+            if delta.get("type") == "text_delta":
+                text_parts.append(delta.get("text", ""))
+            elif delta.get("type") == "thinking_delta":
+                thinking_parts.append(delta.get("thinking", ""))
+            elif delta.get("type") == "input_json_delta" and idx in tools:
+                tools[idx]["args"] += delta.get("partial_json", "")
+        elif event == "message_delta":
+            stop_reason = data.get("delta", {}).get("stop_reason", stop_reason)
+
+    return {
+        "text": "".join(text_parts),
+        "thinking": "".join(thinking_parts),
+        "tools": [tools[i] for i in sorted(tools)],
+        "stop_reason": stop_reason,
+        "events": [e for e, _ in events],
+    }
+
+
+def check_leaks(result, text, label):
+    for marker in LEAK_MARKERS:
+        if marker in text:
+            result.fail(f"{label} contains raw {marker!r} -- internal markup is reaching the client")
+
+
+def check_health(client):
+    r = Result("Proxy reachable")
+    try:
+        status, body = client.get("/health")
+        if status != 200:
+            r.fail(f"/health returned HTTP {status}")
+        else:
+            r.note(f"/health -> {body.strip()}")
+    except urllib.error.HTTPError as e:
+        r.fail(f"/health returned HTTP {e.code}: {e.read().decode()[:200]}")
+    except Exception as e:
+        r.fail(f"cannot reach {client.base}: {e}")
+    return r
+
+
+def check_models(client):
+    r = Result("Model discovery")
+    try:
+        status, body = client.get("/v1/models")
+        models = json.loads(body).get("data", [])
+        if not models:
+            r.fail("/v1/models returned no models; Claude Code model discovery will fail")
+        else:
+            r.note("advertised: " + ", ".join(m.get("id", "?") for m in models[:5]))
+    except Exception as e:
+        r.fail(f"/v1/models failed: {e}")
+    return r
+
+
+def check_non_streaming(client, model):
+    r = Result("Non-streaming reply")
+    try:
+        status, body = client.post("/v1/messages", {
+            "model": model,
+            "max_tokens": 128,
+            "system": SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": "Reply with exactly the word: ready"}],
+        })
+        data = json.loads(body)
+        text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+        if not text.strip():
+            r.fail("no text content returned")
+        check_leaks(r, text, "response")
+        r.note(f"stop_reason={data.get('stop_reason')} text={text.strip()[:80]!r}")
+        usage = data.get("usage", {})
+        if usage.get("input_tokens", 0) <= 0:
+            r.fail("usage.input_tokens is zero; Claude Code's context meter will be wrong")
+    except urllib.error.HTTPError as e:
+        r.fail(f"HTTP {e.code}: {e.read().decode()[:300]}")
+    except Exception as e:
+        r.fail(str(e))
+    return r
+
+
+def check_streaming(client, model):
+    r = Result("Streaming protocol")
+    try:
+        events = client.stream({
+            "model": model,
+            "max_tokens": 128,
+            "system": SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": "Count from 1 to 5, separated by spaces."}],
+        })
+        got = collect(events)
+
+        for required in ["message_start", "content_block_start", "content_block_delta",
+                         "content_block_stop", "message_delta", "message_stop"]:
+            if required not in got["events"]:
+                r.fail(f"missing required SSE event {required!r}")
+
+        if not got["text"].strip():
+            r.fail("stream produced no text")
+        check_leaks(r, got["text"], "streamed text")
+        r.note(f"{len(events)} events, stop_reason={got['stop_reason']}, text={got['text'].strip()[:60]!r}")
+    except urllib.error.HTTPError as e:
+        r.fail(f"HTTP {e.code}: {e.read().decode()[:300]}")
+    except Exception as e:
+        r.fail(str(e))
+    return r
+
+
+def check_tool_call(client, model):
+    """The decisive check: can the model be driven to emit a well-formed tool call?"""
+    r = Result("Tool calling")
+    try:
+        events = client.stream({
+            "model": model,
+            "max_tokens": 512,
+            "system": SYSTEM_PROMPT,
+            "tools": TOOLS,
+            "messages": [{"role": "user", "content": "What is in the file /etc/hostname?"}],
+        })
+        got = collect(events)
+        check_leaks(r, got["text"], "assistant text")
+
+        if not got["tools"]:
+            r.fail("model produced no tool_use block -- it will never take an action in Claude Code")
+            if got["text"]:
+                r.note(f"it replied with text instead: {got['text'].strip()[:160]!r}")
+            return r, None
+
+        call = got["tools"][0]
+        r.note(f"called {call['name']!r} with {call['args'][:120]}")
+
+        if call["name"] not in {t["name"] for t in TOOLS}:
+            r.fail(f"invented a tool name {call['name']!r} that was never offered")
+        try:
+            args = json.loads(call["args"]) if call["args"] else {}
+        except json.JSONDecodeError:
+            r.fail(f"tool arguments are not valid JSON: {call['args'][:160]!r}")
+            return r, None
+        if not isinstance(args, dict) or not args:
+            r.fail("tool called with empty arguments -- the tool would run with nothing to act on")
+        if got["stop_reason"] != "tool_use":
+            r.fail(f"stop_reason is {got['stop_reason']!r}, expected 'tool_use'")
+        return r, call
+    except urllib.error.HTTPError as e:
+        r.fail(f"HTTP {e.code}: {e.read().decode()[:300]}")
+    except Exception as e:
+        r.fail(str(e))
+    return r, None
+
+
+def check_tool_result_loop(client, model, call):
+    """Feed a tool result back and confirm the model uses it -- the core agent loop."""
+    r = Result("Tool-result round trip")
+    if not call:
+        r.skip("skipped: no tool call was produced to answer")
+        return r
+    try:
+        events = client.stream({
+            "model": model,
+            "max_tokens": 512,
+            "system": SYSTEM_PROMPT,
+            "tools": TOOLS,
+            "messages": [
+                {"role": "user", "content": "What is in the file /etc/hostname?"},
+                {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": call["id"], "name": call["name"],
+                    "input": json.loads(call["args"]) if call["args"] else {},
+                }]},
+                {"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": call["id"],
+                    "content": "biggus-machina",
+                }]},
+            ],
+        })
+        got = collect(events)
+        check_leaks(r, got["text"], "assistant text")
+
+        if "biggus-machina" not in got["text"]:
+            r.fail("the model did not use the tool result in its answer; tool results are not landing")
+        r.note(f"answered: {got['text'].strip()[:120]!r}")
+    except urllib.error.HTTPError as e:
+        r.fail(f"HTTP {e.code}: {e.read().decode()[:300]}")
+    except Exception as e:
+        r.fail(str(e))
+    return r
+
+
+def check_multi_turn_memory(client, model):
+    """Confirm earlier turns survive conversion -- the 'it forgot everything' symptom."""
+    r = Result("Multi-turn memory")
+    try:
+        events = client.stream({
+            "model": model,
+            "max_tokens": 256,
+            "system": SYSTEM_PROMPT,
+            "messages": [
+                {"role": "user", "content": "My project's codename is Vermilion. Acknowledge briefly."},
+                {"role": "assistant", "content": "Ok"},
+                {"role": "user", "content": "Tell me a fact about the sky in one sentence."},
+                {"role": "assistant", "content": "The sky appears blue because of Rayleigh scattering."},
+                {"role": "user", "content": "What is my project's codename? Reply with just the name."},
+            ],
+        })
+        got = collect(events)
+        if "vermilion" not in got["text"].lower():
+            r.fail("the model could not recall a fact from earlier in the conversation")
+            r.note(f"it said: {got['text'].strip()[:160]!r}")
+        else:
+            r.note(f"recalled correctly: {got['text'].strip()[:80]!r}")
+    except urllib.error.HTTPError as e:
+        r.fail(f"HTTP {e.code}: {e.read().decode()[:300]}")
+    except Exception as e:
+        r.fail(str(e))
+    return r
+
+
+def check_token_counting(client, model):
+    r = Result("Token counting")
+    try:
+        status, body = client.post("/v1/messages/count_tokens", {
+            "model": model,
+            "system": SYSTEM_PROMPT,
+            "tools": TOOLS,
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+        n = json.loads(body).get("input_tokens", 0)
+        if n <= 0:
+            r.fail("count_tokens returned zero; Claude Code's auto-compaction will misfire")
+        else:
+            r.note(f"{n} tokens for the system prompt plus {len(TOOLS)} tool schemas")
+    except Exception as e:
+        r.fail(f"count_tokens failed: {e}")
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Verify an anthropic-proxy deployment can sustain Claude Code.")
+    ap.add_argument("--url", default="http://localhost:8787", help="proxy base URL")
+    ap.add_argument("--key", default="anything", help="value for x-api-key (ANTHROPIC_PROXY_CLIENT_KEY if set)")
+    ap.add_argument("--model", default="claude-sonnet-4-6", help="Anthropic-visible model to request")
+    ap.add_argument("--timeout", type=float, default=180.0, help="per-request timeout in seconds")
+    ap.add_argument("--verbose", action="store_true", help="dump every SSE event")
+    args = ap.parse_args()
+
+    client = Client(args.url, args.key, args.timeout, args.verbose)
+
+    print(f"Verifying {args.url} with model {args.model}\n")
+
+    results = [check_health(client)]
+    if not results[0].ok:
+        report(results)
+        return 1
+
+    results.append(check_models(client))
+    results.append(check_non_streaming(client, args.model))
+    results.append(check_streaming(client, args.model))
+
+    tool_result, call = check_tool_call(client, args.model)
+    results.append(tool_result)
+    results.append(check_tool_result_loop(client, args.model, call))
+    results.append(check_multi_turn_memory(client, args.model))
+    results.append(check_token_counting(client, args.model))
+
+    return report(results)
+
+
+def report(results):
+    failed = 0
+    for r in results:
+        if r.skipped:
+            mark = "SKIP"
+        elif r.ok:
+            mark = "PASS"
+        else:
+            mark = "FAIL"
+            failed += 1
+        print(f"[{mark}] {r.name}")
+        for line in r.detail:
+            print(f"       {line}")
+
+    print()
+    if failed:
+        print(f"{failed} of {len(results)} checks failed.")
+        print("See docs/guides/qwen-sglang.md for the symptom-to-cause table.")
+    else:
+        print(f"All {len(results)} checks passed. This model can drive Claude Code.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

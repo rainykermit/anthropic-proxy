@@ -71,6 +71,42 @@ Flag by flag, and why each one matters:
 - `--mem-fraction-static` is the share of VRAM reserved for weights plus KV cache. Lower
   it to 0.80 if you hit out-of-memory at startup.
 
+### Running it in Docker
+
+If the server runs in a container, the port you publish is the port to talk to -- not the
+port inside the container. With `-p 8011:30000` the API is on **8011**, even though the
+server's own arguments say 30000. Point `ANTHROPIC_PROXY_UPSTREAM_URL` at the published
+port.
+
+```bash
+docker rm -f qwen-sglang 2>/dev/null
+docker run -d --name qwen-sglang \
+  --gpus all \
+  --shm-size 16g \
+  -p 8011:30000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  lmsysorg/sglang:latest \
+  python3 -m sglang.launch_server \
+    --model-path Qwen/Qwen3-Coder-30B-A3B-Instruct \
+    --served-model-name Qwen3-Coder-30B-A3B-Instruct \
+    --host 0.0.0.0 --port 30000 \
+    --tp 2 \
+    --enable-expert-parallel \
+    --context-length 131072 \
+    --tool-call-parser qwen3_coder \
+    --mem-fraction-static 0.85
+```
+
+Two container-specific notes:
+
+- **`--gpus all` is not `--tp 2`.** The first makes both cards *visible*; the second makes
+  the model actually *use* them. Without `--tp`, one card fills up and the other sits at
+  a few MiB. Check with `nvidia-smi` after startup.
+- **The image tag decides which parsers exist.** A tool-call parser cannot predate the
+  model it parses: an image released before a given model shipped will reject
+  `--tool-call-parser` for it with an "invalid choice" error at startup. If you are
+  pinning a version rather than using `latest`, pin one released after your model.
+
 For a thinking model such as `Qwen3-32B`, add `--reasoning-parser qwen3` so reasoning is
 returned in its own field, and switch the proxy's sampling to `TEMPERATURE=0.6` and
 `TOP_P=0.95`.
@@ -106,6 +142,49 @@ claude
 
 If the proxy listens on anything other than localhost, set
 `ANTHROPIC_PROXY_CLIENT_KEY` and use that exact value as `ANTHROPIC_API_KEY`.
+
+## 6. Verify the whole path before trusting it
+
+`diagnose-backend.sh` checks the model server. This checks the assembled system the way
+Claude Code will actually use it:
+
+```bash
+./scripts/verify-claude-code.py --url http://localhost:8787
+```
+
+It drives the proxy through a realistic Claude Code workload -- full system prompt, real
+tool schemas, streaming SSE, and a complete tool-result round trip -- and reports eight
+checks. The ones that matter most:
+
+- **Tool calling.** Does the model emit a well-formed `tool_use` block with non-empty
+  arguments naming a tool that was actually offered? A model that fails here will never
+  take an action in Claude Code, no matter how good its prose is.
+- **Tool-result round trip.** Fed a tool result, does the model use it in its answer?
+  This is the agent loop; if it fails, every task stalls after the first step.
+- **Multi-turn memory.** Can the model recall a fact from earlier in the conversation?
+  Failure here means history is being lost between the client and the model.
+
+Run it after every model swap and after any change to `.env`. It is the fastest way to
+tell a model problem from a configuration problem.
+
+To exercise the proxy without a GPU -- useful when changing proxy settings, or to see what
+a misconfigured server looks like -- run the bundled mock:
+
+```bash
+# Terminal 1: a backend that imitates a server started WITHOUT the right parsers.
+./scripts/mock-backend.py --mode bad --port 39000
+
+# Terminal 2:
+ANTHROPIC_PROXY_UPSTREAM_URL=http://127.0.0.1:39000/v1/chat/completions \
+ANTHROPIC_PROXY_DEFAULT_MODEL=mock-qwen ./anthropic-proxy serve
+
+# Terminal 3:
+./scripts/verify-claude-code.py
+```
+
+All eight checks still pass against `--mode bad`, because the proxy strips the leaked
+reasoning and recovers the tool calls from the text channel. That is the safety net
+working; fix the server flags anyway, since the net costs quality and latency.
 
 ## Troubleshooting
 
