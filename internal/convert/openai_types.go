@@ -3,16 +3,24 @@ package convert
 import "encoding/json"
 
 type OpenAIRequest struct {
-	Model         string               `json:"model"`
-	Messages      []OpenAIMessage      `json:"messages"`
-	MaxTokens     int                  `json:"max_tokens,omitempty"`
-	Temperature   *float64             `json:"temperature,omitempty"`
-	TopP          *float64             `json:"top_p,omitempty"`
-	Stop          []string             `json:"stop,omitempty"`
-	Tools         []OpenAITool         `json:"tools,omitempty"`
-	ToolChoice    json.RawMessage      `json:"tool_choice,omitempty"`
-	Stream        bool                 `json:"stream,omitempty"`
-	StreamOptions *OpenAIStreamOptions `json:"stream_options,omitempty"`
+	Model       string          `json:"model"`
+	Messages    []OpenAIMessage `json:"messages"`
+	MaxTokens   int             `json:"max_tokens,omitempty"`
+	Temperature *float64        `json:"temperature,omitempty"`
+	TopP        *float64        `json:"top_p,omitempty"`
+	Stop        []string        `json:"stop,omitempty"`
+	// top_k, min_p and repetition_penalty are vLLM/SGLang extensions to the OpenAI
+	// schema. They are pointers so they are only sent when explicitly configured,
+	// keeping requests valid against strict OpenAI-compatible endpoints.
+	TopK              *int                 `json:"top_k,omitempty"`
+	MinP              *float64             `json:"min_p,omitempty"`
+	PresencePenalty   *float64             `json:"presence_penalty,omitempty"`
+	FrequencyPenalty  *float64             `json:"frequency_penalty,omitempty"`
+	RepetitionPenalty *float64             `json:"repetition_penalty,omitempty"`
+	Tools             []OpenAITool         `json:"tools,omitempty"`
+	ToolChoice        json.RawMessage      `json:"tool_choice,omitempty"`
+	Stream            bool                 `json:"stream,omitempty"`
+	StreamOptions     *OpenAIStreamOptions `json:"stream_options,omitempty"`
 }
 
 type OpenAIStreamOptions struct {

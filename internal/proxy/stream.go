@@ -39,15 +39,16 @@ func (p *Proxy) handleStream(w http.ResponseWriter, ctx context.Context, areq *a
 		p.errorf("[#%d] stream init: %v", reqID, err)
 		return
 	}
+	sanitizer := newResponseSanitizer(p.cfg)
 
 	scanner := newStreamScanner(resp.Body)
 	if ok := p.scanOpenAIStream(ctx, scanner, reqID, "", func(chunk convert.OpenAIStreamChunk) error {
-		return p.handleNativeStreamChunk(state, chunk, reqID)
+		return p.handleNativeStreamChunk(state, sanitizer, chunk, reqID)
 	}); !ok {
 		return
 	}
 
-	finalUsage, ok := p.finishNativeStream(state, reqID)
+	finalUsage, ok := p.finishNativeStream(state, sanitizer, reqID)
 	if !ok {
 		return
 	}
@@ -57,7 +58,7 @@ func (p *Proxy) handleStream(w http.ResponseWriter, ctx context.Context, areq *a
 }
 
 // handleNativeStreamChunk translates one OpenAI native-tool stream chunk into Anthropic SSE events.
-func (p *Proxy) handleNativeStreamChunk(state *streamState, chunk convert.OpenAIStreamChunk, reqID uint64) error {
+func (p *Proxy) handleNativeStreamChunk(state *streamState, sanitizer *responseSanitizer, chunk convert.OpenAIStreamChunk, reqID uint64) error {
 	applyStreamUsage(state, chunk.Usage)
 
 	if !state.messageStarted {
@@ -68,10 +69,10 @@ func (p *Proxy) handleNativeStreamChunk(state *streamState, chunk convert.OpenAI
 	}
 
 	for _, ch := range chunk.Choices {
-		if err := emitNativeReasoningDelta(state, ch); err != nil {
+		if err := emitNativeReasoningDelta(state, sanitizer, ch); err != nil {
 			return err
 		}
-		if err := emitNativeTextDelta(state, ch); err != nil {
+		if err := emitNativeTextDelta(state, sanitizer, ch); err != nil {
 			return err
 		}
 
@@ -87,10 +88,16 @@ func (p *Proxy) handleNativeStreamChunk(state *streamState, chunk convert.OpenAI
 	return nil
 }
 
-// emitNativeReasoningDelta opens the thinking block lazily before writing reasoning text.
-func emitNativeReasoningDelta(state *streamState, ch convert.OpenAIStreamChoice) error {
+// emitNativeReasoningDelta forwards reasoning arriving in a dedicated upstream field.
+func emitNativeReasoningDelta(state *streamState, sanitizer *responseSanitizer, ch convert.OpenAIStreamChoice) error {
 	reasoning := firstNonEmpty(ch.Delta.ReasoningContent, ch.Delta.Reasoning, ch.Delta.Thinking)
-	if reasoning == "" {
+	return emitReasoning(state, sanitizer, reasoning)
+}
+
+// emitReasoning surfaces chain-of-thought as an Anthropic thinking block, or drops it when
+// the client did not ask for thinking. Reasoning is never emitted as assistant text.
+func emitReasoning(state *streamState, sanitizer *responseSanitizer, reasoning string) error {
+	if reasoning == "" || !sanitizer.wantsThinking() {
 		return nil
 	}
 	if err := state.openThinkingBlock(); err != nil {
@@ -99,25 +106,57 @@ func emitNativeReasoningDelta(state *streamState, ch convert.OpenAIStreamChoice)
 	return state.emitThinkingDelta(reasoning)
 }
 
-// emitNativeTextDelta opens the text block lazily before writing content deltas.
-func emitNativeTextDelta(state *streamState, ch convert.OpenAIStreamChoice) error {
-	if ch.Delta.Content == "" {
+// emitNativeTextDelta sanitizes one content delta, then emits whatever is left as text.
+func emitNativeTextDelta(state *streamState, sanitizer *responseSanitizer, ch convert.OpenAIStreamChoice) error {
+	visible, reasoning, calls := sanitizer.processText(ch.Delta.Content)
+	if err := emitReasoning(state, sanitizer, reasoning); err != nil {
+		return err
+	}
+	for _, call := range calls {
+		state.recordRecoveredToolCall(call)
+	}
+	if visible == "" {
 		return nil
 	}
 	if err := state.openTextBlock(); err != nil {
 		return err
 	}
-	return state.emitTextDelta(ch.Delta.Content)
+	return state.emitTextDelta(visible)
 }
 
-// finishNativeStream emits the trailing Anthropic stream events and returns final usage.
-func (p *Proxy) finishNativeStream(state *streamState, reqID uint64) (anthropic.Usage, bool) {
+// finishNativeStream drains the sanitizer, emits the trailing events, and returns usage.
+func (p *Proxy) finishNativeStream(state *streamState, sanitizer *responseSanitizer, reqID uint64) (anthropic.Usage, bool) {
 	if !state.messageStarted {
 		_ = state.emitMessageStart()
+	}
+	if err := flushSanitizer(state, sanitizer); err != nil {
+		p.errorf("[#%d] flush stream: %v", reqID, err)
+		return anthropic.Usage{}, false
 	}
 	if err := state.finish(); err != nil {
 		p.errorf("[#%d] finish stream: %v", reqID, err)
 		return anthropic.Usage{}, false
 	}
+	if len(state.malformedToolCalls) > 0 {
+		p.warnf("[#%d] discarded %d malformed tool call(s): %v", reqID, len(state.malformedToolCalls), state.malformedToolCalls)
+	}
 	return streamUsage(state), true
+}
+
+// flushSanitizer releases text and tool calls still buffered when the upstream stream ends.
+func flushSanitizer(state *streamState, sanitizer *responseSanitizer) error {
+	visible, reasoning, calls := sanitizer.flush()
+	if err := emitReasoning(state, sanitizer, reasoning); err != nil {
+		return err
+	}
+	for _, call := range calls {
+		state.recordRecoveredToolCall(call)
+	}
+	if visible == "" {
+		return nil
+	}
+	if err := state.openTextBlock(); err != nil {
+		return err
+	}
+	return state.emitTextDelta(visible)
 }

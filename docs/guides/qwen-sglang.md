@@ -1,0 +1,124 @@
+# Running Claude Code against Qwen on SGLang or vLLM
+
+This guide covers the server side. The proxy can only translate what the model server
+gives it, so most "the model ignores my tools" and "the model forgot the conversation"
+problems are fixed here rather than in `.env`.
+
+## 1. Confirm what you are actually running
+
+```bash
+./scripts/diagnose-backend.sh http://localhost:30000/v1
+```
+
+The two probes at the end matter most:
+
+- **Native tool-calling probe.** A healthy server returns a `tool_calls` array in the
+  response. If the call instead appears as text inside `content` — `<tool_call>{...}` or
+  `<function=...>` — the server was started without a matching tool-call parser. Fix the
+  launch flags; the proxy's `RECOVER_TEXT_TOOL_CALLS` fallback will keep you working in
+  the meantime, but it is a safety net, not a substitute.
+- **Reasoning-leak probe.** If `<think>` appears in `content`, the server has no reasoning
+  parser. Keep `ANTHROPIC_PROXY_STRIP_REASONING=1` so those tokens do not reach your
+  terminal as assistant output.
+
+## 2. Pick a model that can actually drive an agent loop
+
+Claude Code sends a system prompt plus fifteen-odd tool schemas — roughly 15k tokens of
+instructions — before your question. Models below about 30B parameters do not reliably
+follow that much instruction while also calling tools correctly. A 7B model will look
+like it is "not understanding the request" no matter how well the proxy is configured.
+
+On two 24GB cards, `Qwen3-Coder-30B-A3B-Instruct` is the best fit. It is a
+mixture-of-experts model with only ~3B parameters active per token, so it runs at small-model
+speed while following instructions like a much larger one, and it is trained specifically
+for agentic tool use with a 256k native context.
+
+Quantization on 2x24GB:
+
+| Quant | Weights | Verdict |
+| --- | --- | --- |
+| 8-bit (GPTQ/compressed-tensors) | ~32GB | **Best choice.** Splits to ~16GB per card with `--tp 2`, leaving ample room for KV cache at 128k context. Minimal quality loss. |
+| 4-bit AWQ | ~17GB | Fits easily and leaves room for very long context, but quantization authors warn this MoE loses noticeable quality at 4-bit. Use if you need the headroom. |
+| BF16 | ~60GB | Does not fit. |
+
+## 3. Launch the server
+
+```bash
+python -m sglang.launch_server \
+  --model-path Qwen/Qwen3-Coder-30B-A3B-Instruct \
+  --tp 2 \
+  --enable-expert-parallel \
+  --context-length 131072 \
+  --tool-call-parser qwen3_coder \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --mem-fraction-static 0.85
+```
+
+Flag by flag, and why each one matters:
+
+- `--tp 2` shards the model across both cards. Without it everything lands on GPU 0 and
+  the second card sits idle — which is exactly what `nvidia-smi` shows on a misconfigured
+  box: one card pinned near 24GB, the other at 4MiB.
+- `--enable-expert-parallel` is **required** for this model at `--tp 2`. Its expert
+  tensors do not divide evenly across two ranks, and startup fails without it.
+- `--context-length` is the number that must match `ANTHROPIC_PROXY_CONTEXT_WINDOW`.
+  If the server's window is smaller than what the proxy believes, requests fail upstream;
+  if it is larger, you are wasting VRAM you could give the KV cache.
+- `--tool-call-parser qwen3_coder` is what turns the model's tool syntax into a real
+  `tool_calls` array. Use `qwen25` for Qwen2.5 models. **Omitting this is the single most
+  common cause of "the model ignores its tools."**
+- `--mem-fraction-static` is the share of VRAM reserved for weights plus KV cache. Lower
+  it to 0.80 if you hit out-of-memory at startup.
+
+For a thinking model such as `Qwen3-32B`, add `--reasoning-parser qwen3` so reasoning is
+returned in its own field, and switch the proxy's sampling to `TEMPERATURE=0.6` and
+`TOP_P=0.95`.
+
+The vLLM equivalent uses `--max-model-len` instead of `--context-length`,
+`--tensor-parallel-size` instead of `--tp`, and additionally requires
+`--enable-auto-tool-choice` alongside `--tool-call-parser`.
+
+## 4. Point the proxy at it
+
+Copy `.env.example` to `.env`. Its defaults already match the command above. The two
+values you must keep in sync by hand:
+
+```bash
+ANTHROPIC_PROXY_DEFAULT_MODEL=Qwen/Qwen3-Coder-30B-A3B-Instruct   # exactly as /v1/models reports it
+ANTHROPIC_PROXY_CONTEXT_WINDOW=131072                             # same as --context-length
+```
+
+Then:
+
+```bash
+make build && ./anthropic-proxy serve
+```
+
+## 5. Point Claude Code at the proxy
+
+```bash
+export ANTHROPIC_BASE_URL=http://your-server:8787
+export ANTHROPIC_API_KEY=anything
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+claude
+```
+
+If the proxy listens on anything other than localhost, set
+`ANTHROPIC_PROXY_CLIENT_KEY` and use that exact value as `ANTHROPIC_API_KEY`.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Model never calls tools | No `--tool-call-parser`, or `TOOL_FORMAT=xml` | Add the parser flag; set `TOOL_FORMAT=native` |
+| Raw `<tool_call>` or `<function=` markup in output | Wrong tool-call parser for the model | Match the parser to the model family |
+| `<think>` text in your terminal | No `--reasoning-parser` | Keep `STRIP_REASONING=1`; add the server flag |
+| Model forgets earlier turns | Server context window smaller than the transcript | Raise `--context-length`; set `CONTEXT_WINDOW` to match |
+| Repeats itself, ignores corrections | Temperature too high (client sends 1) or exactly 0 | Use the sampling block in `.env.example` |
+| Upstream 400 partway into a session | `max_tokens` plus prompt exceeds the window | Set `CONTEXT_WINDOW` and `MAX_OUTPUT_TOKENS` |
+| Tool runs with no arguments | Malformed JSON arguments from the model | Already repaired by the proxy; check logs for `discarded malformed tool call` |
+| One GPU full, one idle | Missing `--tp 2` | Add `--tp 2 --enable-expert-parallel` |
+
+Run the proxy with `ANTHROPIC_PROXY_LOG_LEVEL=debug` while bringing up a new model. It
+logs the resolved upstream model, tool count, and any history trimming for each request.

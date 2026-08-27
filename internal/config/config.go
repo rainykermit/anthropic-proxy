@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,29 @@ type Config struct {
 	RequestTimeout      time.Duration
 	MaxRequestBody      int64
 	ForwardCacheControl bool
+
+	// Sampling overrides. Claude Code sends parameters tuned for Anthropic models
+	// (typically temperature 1), which drives open-weight models into repetition and
+	// instruction drift. Any field set here replaces what the client asked for.
+	Temperature       *float64
+	TopP              *float64
+	TopK              *int
+	MinP              *float64
+	PresencePenalty   *float64
+	FrequencyPenalty  *float64
+	RepetitionPenalty *float64
+
+	// Output and context budgeting.
+	MaxOutputTokens int
+	ContextWindow   int
+	ContextReserve  int
+
+	// Response repair. These two default to enabled, so they are tri-state pointers:
+	// a nil value means "unset, use the safe default". A plain bool would make the Go
+	// zero value silently disable sanitizing for any Config not built by Load.
+	StripReasoning       *bool
+	EmitThinking         bool
+	RecoverTextToolCalls *bool
 }
 
 const (
@@ -56,6 +80,22 @@ const (
 	envMaxRequestBodyBytes    = envPrefix + "MAX_REQUEST_BODY_BYTES"
 	envForwardCacheControl    = envPrefix + "FORWARD_CACHE_CONTROL"
 	envLogLevel               = envPrefix + "LOG_LEVEL"
+
+	envTemperature       = envPrefix + "TEMPERATURE"
+	envTopP              = envPrefix + "TOP_P"
+	envTopK              = envPrefix + "TOP_K"
+	envMinP              = envPrefix + "MIN_P"
+	envPresencePenalty   = envPrefix + "PRESENCE_PENALTY"
+	envFrequencyPenalty  = envPrefix + "FREQUENCY_PENALTY"
+	envRepetitionPenalty = envPrefix + "REPETITION_PENALTY"
+
+	envMaxOutputTokens = envPrefix + "MAX_OUTPUT_TOKENS"
+	envContextWindow   = envPrefix + "CONTEXT_WINDOW"
+	envContextReserve  = envPrefix + "CONTEXT_RESERVE"
+
+	envStripReasoning       = envPrefix + "STRIP_REASONING"
+	envEmitThinking         = envPrefix + "EMIT_THINKING"
+	envRecoverTextToolCalls = envPrefix + "RECOVER_TEXT_TOOL_CALLS"
 )
 
 // Load reads the current directory .env file and environment variables into a validated Config.
@@ -92,12 +132,16 @@ func newViper() (*viper.Viper, error) {
 func setDefaults(v *viper.Viper) {
 	v.SetDefault(envListenAddr, ":8787")
 	v.SetDefault(envUpstreamURL, "https://api.openai.com/v1/chat/completions")
-	v.SetDefault(envToolFormat, ToolFormatXML)
+	v.SetDefault(envToolFormat, ToolFormatNative)
 	v.SetDefault(envForceModel, true)
 	v.SetDefault(envRequestTimeoutSec, 600)
 	v.SetDefault(envMaxRequestBodyBytes, int64(32<<20))
 	v.SetDefault(envForwardCacheControl, false)
 	v.SetDefault(envLogLevel, "")
+	v.SetDefault(envStripReasoning, true)
+	v.SetDefault(envEmitThinking, false)
+	v.SetDefault(envRecoverTextToolCalls, true)
+	v.SetDefault(envContextReserve, 4096)
 	v.SetDefault(envDefaultOpusModel, anthropic.DefaultOpusModel)
 	v.SetDefault(envDefaultSonnetModel, anthropic.DefaultSonnetModel)
 	v.SetDefault(envDefaultHaikuModel, anthropic.DefaultHaikuModel)
@@ -142,11 +186,70 @@ func getPositiveInt64(v *viper.Viper, k string, d int64) int64 {
 	return n
 }
 
+// boolPtr returns a pointer to b, marking a tri-state flag as explicitly set.
+func boolPtr(b bool) *bool { return &b }
+
+// StripReasoningEnabled reports whether inline chain-of-thought is removed from model
+// output. It defaults to true so that a zero-valued Config still sanitizes.
+func (c *Config) StripReasoningEnabled() bool {
+	if c == nil || c.StripReasoning == nil {
+		return true
+	}
+	return *c.StripReasoning
+}
+
+// RecoverTextToolCallsEnabled reports whether tool calls left in the text channel are
+// recovered. It defaults to true so that a zero-valued Config still recovers them.
+func (c *Config) RecoverTextToolCallsEnabled() bool {
+	if c == nil || c.RecoverTextToolCalls == nil {
+		return true
+	}
+	return *c.RecoverTextToolCalls
+}
+
+// EmitThinkingEnabled reports whether reasoning is surfaced as Anthropic thinking blocks.
+func (c *Config) EmitThinkingEnabled() bool {
+	return c != nil && c.EmitThinking
+}
+
+// getFloatPtr parses an optional float config value, returning nil when unset or invalid
+// so that the client-supplied value is left untouched.
+func getFloatPtr(v *viper.Viper, k string) *float64 {
+	if !v.IsSet(k) {
+		return nil
+	}
+	raw := strings.TrimSpace(v.GetString(k))
+	if raw == "" {
+		return nil
+	}
+	n, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+// getIntPtr parses an optional integer config value, returning nil when unset or invalid.
+func getIntPtr(v *viper.Viper, k string) *int {
+	if !v.IsSet(k) {
+		return nil
+	}
+	raw := strings.TrimSpace(v.GetString(k))
+	if raw == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
 // normalizeToolFormat validates the configured tool conversion mode.
 func normalizeToolFormat(raw string) (string, error) {
 	format := strings.ToLower(strings.TrimSpace(raw))
 	if format == "" {
-		return ToolFormatXML, nil
+		return ToolFormatNative, nil
 	}
 	switch format {
 	case ToolFormatXML, ToolFormatNative:
@@ -181,6 +284,22 @@ func load(v *viper.Viper) (*Config, error) {
 		RequestTimeout:      time.Duration(getInt(v, envRequestTimeoutSec, 600)) * time.Second,
 		MaxRequestBody:      getPositiveInt64(v, envMaxRequestBodyBytes, 32<<20),
 		ForwardCacheControl: getBool(v, envForwardCacheControl, false),
+
+		Temperature:       getFloatPtr(v, envTemperature),
+		TopP:              getFloatPtr(v, envTopP),
+		TopK:              getIntPtr(v, envTopK),
+		MinP:              getFloatPtr(v, envMinP),
+		PresencePenalty:   getFloatPtr(v, envPresencePenalty),
+		FrequencyPenalty:  getFloatPtr(v, envFrequencyPenalty),
+		RepetitionPenalty: getFloatPtr(v, envRepetitionPenalty),
+
+		MaxOutputTokens: getInt(v, envMaxOutputTokens, 0),
+		ContextWindow:   getInt(v, envContextWindow, 0),
+		ContextReserve:  getInt(v, envContextReserve, 4096),
+
+		StripReasoning:       boolPtr(getBool(v, envStripReasoning, true)),
+		EmitThinking:         getBool(v, envEmitThinking, false),
+		RecoverTextToolCalls: boolPtr(getBool(v, envRecoverTextToolCalls, true)),
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 10 * time.Minute

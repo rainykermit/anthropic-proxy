@@ -12,7 +12,6 @@ import (
 )
 
 var (
-	xmlThinkBlockPattern = regexp.MustCompile(`(?is)<think>.*?</think>`)
 	xmlToolCodePattern   = regexp.MustCompile(`(?is)<tool_code\s+name\s*=\s*"([^"]+)"\s*>(.*?)</\s*tool_code\s*>`)
 	xmlNestedToolPattern = regexp.MustCompile(`(?is)<tool\s+name="[^"]*">\s*`)
 	xmlCloseToolPattern  = regexp.MustCompile(`(?is)</tool>\s*`)
@@ -21,27 +20,38 @@ var (
 
 type xmlStreamState struct {
 	stream           *streamState
+	sanitizer        *responseSanitizer
 	buffer           string
 	toolCallsEmitted int
 }
 
 // newXMLStreamState creates XML fallback parsing state for one streaming response.
-func newXMLStreamState(stream *streamState) *xmlStreamState {
-	return &xmlStreamState{stream: stream}
+func newXMLStreamState(stream *streamState, sanitizer *responseSanitizer) *xmlStreamState {
+	return &xmlStreamState{stream: stream, sanitizer: sanitizer}
 }
 
-// processText appends model text to the XML buffer and emits complete parsed blocks.
+// processText sanitizes model text, then appends what remains to the XML tool buffer.
+//
+// Reasoning is removed by the shared streaming stripper rather than by a regex over the
+// buffer: a regex can only match a complete block, so an unterminated one used to be
+// flushed to the client as assistant text at end of stream.
 func (s *xmlStreamState) processText(delta string) error {
-	if delta == "" {
+	visible, reasoning, calls := s.sanitizer.processText(delta)
+	if err := emitReasoning(s.stream, s.sanitizer, reasoning); err != nil {
+		return err
+	}
+	for _, call := range calls {
+		s.stream.recordRecoveredToolCall(call)
+	}
+	if visible == "" {
 		return nil
 	}
-	s.buffer += delta
+	s.buffer += visible
 	return s.processBuffer()
 }
 
 // processBuffer extracts complete XML tool calls while preserving preceding user-visible text.
 func (s *xmlStreamState) processBuffer() error {
-	s.buffer = xmlThinkBlockPattern.ReplaceAllString(s.buffer, "")
 	for {
 		loc := xmlToolCodePattern.FindStringSubmatchIndex(s.buffer)
 		if loc == nil {
@@ -65,9 +75,20 @@ func (s *xmlStreamState) processBuffer() error {
 	}
 }
 
-// flushRemainingContent emits any buffered non-tool text after the upstream stream ends.
+// flushRemainingContent drains the sanitizer and emits any buffered non-tool text.
 func (s *xmlStreamState) flushRemainingContent() error {
-	s.buffer = xmlThinkBlockPattern.ReplaceAllString(s.buffer, "")
+	visible, reasoning, calls := s.sanitizer.flush()
+	if err := emitReasoning(s.stream, s.sanitizer, reasoning); err != nil {
+		return err
+	}
+	for _, call := range calls {
+		s.stream.recordRecoveredToolCall(call)
+	}
+	s.buffer += visible
+	if err := s.processBuffer(); err != nil {
+		return err
+	}
+
 	text := strings.TrimSpace(s.buffer)
 	s.buffer = ""
 	if text == "" {
@@ -92,10 +113,12 @@ func (s *xmlStreamState) emitToolUseBlock(name, args string) error {
 	if err := s.stream.openToolBlock(-1-s.toolCallsEmitted, "", name); err != nil {
 		return err
 	}
-	if strings.TrimSpace(args) == "" || !json.Valid([]byte(args)) {
-		args = "{}"
+	repaired, ok := convert.RepairToolArguments(args)
+	if !ok {
+		repaired = json.RawMessage(`{}`)
+		s.stream.malformedToolCalls = append(s.stream.malformedToolCalls, name)
 	}
-	if err := s.stream.emitToolArgsDelta(s.stream.currentBlockIndex, args); err != nil {
+	if err := s.stream.emitToolArgsDelta(s.stream.currentBlockIndex, string(repaired)); err != nil {
 		return err
 	}
 	if err := s.stream.closeCurrentBlock(); err != nil {
@@ -145,7 +168,7 @@ func (p *Proxy) handleXMLStream(w http.ResponseWriter, ctx context.Context, areq
 		p.errorf("[#%d] xml stream init: %v", reqID, err)
 		return
 	}
-	xmlState := newXMLStreamState(stream)
+	xmlState := newXMLStreamState(stream, newResponseSanitizer(p.cfg))
 
 	scanner := newStreamScanner(resp.Body)
 	if ok := p.scanOpenAIStream(ctx, scanner, reqID, "xml", func(chunk convert.OpenAIStreamChunk) error {
@@ -176,13 +199,8 @@ func (p *Proxy) handleXMLStreamChunk(stream *streamState, xmlState *xmlStreamSta
 
 	for _, ch := range chunk.Choices {
 		reasoning := firstNonEmpty(ch.Delta.ReasoningContent, ch.Delta.Reasoning, ch.Delta.Thinking)
-		if reasoning != "" {
-			if err := stream.openThinkingBlock(); err != nil {
-				return err
-			}
-			if err := stream.emitThinkingDelta(reasoning); err != nil {
-				return err
-			}
+		if err := emitReasoning(stream, xmlState.sanitizer, reasoning); err != nil {
+			return err
 		}
 
 		// XML mode buffers text until a complete tool_code block can be parsed safely.
@@ -209,6 +227,9 @@ func (p *Proxy) finishXMLStream(stream *streamState, xmlState *xmlStreamState, r
 	if err := stream.finishWithToolCalls(xmlState.toolCallsEmitted > 0); err != nil {
 		p.errorf("[#%d] finish xml stream: %v", reqID, err)
 		return anthropic.Usage{}, false
+	}
+	if len(stream.malformedToolCalls) > 0 {
+		p.warnf("[#%d] discarded %d malformed tool call(s): %v", reqID, len(stream.malformedToolCalls), stream.malformedToolCalls)
 	}
 	return streamUsage(stream), true
 }

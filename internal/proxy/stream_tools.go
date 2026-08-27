@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -64,6 +63,18 @@ func (s *streamState) emitToolArgsDelta(idx int, partial string) error {
 	})
 }
 
+// recordRecoveredToolCall queues a tool call that was recovered from the model's text
+// output. Recovered calls are keyed by descending negative indices so they can never
+// collide with the upstream-assigned indices of natively parsed calls.
+func (s *streamState) recordRecoveredToolCall(call convert.TextToolCall) {
+	s.recoveredToolSeq--
+	idx := s.recoveredToolSeq
+	pending := &pendingToolCall{name: call.Name}
+	pending.arguments.Write(call.Arguments)
+	s.toolCalls[idx] = pending
+	s.toolOrder = append(s.toolOrder, idx)
+}
+
 // recordToolDelta buffers upstream tool-call deltas until they can form valid Anthropic blocks.
 func (s *streamState) recordToolDelta(tc convert.OpenAIStreamToolCall) {
 	pending, ok := s.toolCalls[tc.Index]
@@ -90,14 +101,23 @@ func (s *streamState) recordToolDelta(tc convert.OpenAIStreamToolCall) {
 	}
 }
 
-// flushToolCalls emits all buffered tool calls as complete Anthropic tool_use blocks.
-func (s *streamState) flushToolCalls() error {
+// flushToolCalls emits buffered tool calls as Anthropic tool_use blocks and reports how
+// many were emitted.
+//
+// Arguments that will not parse are repaired rather than replaced with an empty object.
+// Substituting "{}" produced a syntactically valid call with every argument stripped, so
+// the client would run a tool such as Bash with no command at all and report a confusing
+// failure. A call that cannot be repaired is dropped and described in a text block, which
+// leaves the model a chance to reissue it correctly on the next turn.
+func (s *streamState) flushToolCalls() (int, error) {
 	if len(s.toolOrder) == 0 {
-		return nil
+		return 0, nil
 	}
 	if err := s.closeCurrentBlock(); err != nil {
-		return err
+		return 0, err
 	}
+
+	emitted := 0
 	for _, oaiIdx := range s.toolOrder {
 		pending := s.toolCalls[oaiIdx]
 		if pending == nil {
@@ -107,21 +127,41 @@ func (s *streamState) flushToolCalls() error {
 		if name == "" {
 			name = s.fallbackToolName(oaiIdx)
 		}
+
+		raw := pending.arguments.String()
+		args, ok := convert.RepairToolArguments(raw)
+		if !ok {
+			s.malformedToolCalls = append(s.malformedToolCalls, name)
+			if err := s.emitMalformedToolNotice(name, raw); err != nil {
+				return emitted, err
+			}
+			continue
+		}
+
 		if err := s.openToolBlock(oaiIdx, pending.id, name); err != nil {
-			return err
+			return emitted, err
 		}
-		args := pending.arguments.String()
-		if args == "" || !json.Valid([]byte(args)) {
-			args = "{}"
-		}
-		if err := s.emitToolArgsDelta(s.currentBlockIndex, args); err != nil {
-			return err
+		if err := s.emitToolArgsDelta(s.currentBlockIndex, string(args)); err != nil {
+			return emitted, err
 		}
 		if err := s.closeCurrentBlock(); err != nil {
-			return err
+			return emitted, err
 		}
+		emitted++
 	}
-	return nil
+	return emitted, nil
+}
+
+// emitMalformedToolNotice tells the client, in plain text, that a tool call was unusable.
+func (s *streamState) emitMalformedToolNotice(name, raw string) error {
+	if err := s.openTextBlock(); err != nil {
+		return err
+	}
+	notice := fmt.Sprintf("\n[proxy] Discarded a malformed call to tool %q: its arguments were not valid JSON (%s).\n", name, truncate(raw, 200))
+	if err := s.emitTextDelta(notice); err != nil {
+		return err
+	}
+	return s.closeCurrentBlock()
 }
 
 // fallbackToolName returns a stable tool name when upstream stream chunks omit one.

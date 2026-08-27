@@ -40,16 +40,71 @@ func ToOpenAI(a *anthropic.Request, cfg *config.Config) (*OpenAIRequest, error) 
 func newOpenAIRequest(a *anthropic.Request, cfg *config.Config) *OpenAIRequest {
 	o := &OpenAIRequest{
 		Model:       Model(cfg, a.Model),
-		MaxTokens:   a.MaxTokens,
+		MaxTokens:   clampMaxTokens(a.MaxTokens, cfg),
 		Temperature: a.Temperature,
 		TopP:        a.TopP,
+		TopK:        a.TopK,
 		Stop:        a.StopSequences,
 		Stream:      a.Stream,
 	}
+	applySamplingOverrides(o, cfg)
 	if a.Stream {
 		o.StreamOptions = &OpenAIStreamOptions{IncludeUsage: true}
 	}
 	return o
+}
+
+// applySamplingOverrides replaces client-supplied sampling parameters with the values
+// configured for the upstream model. Claude Code tunes its requests for Anthropic models
+// and commonly sends temperature 1, which pushes open-weight models into repetition loops
+// and instruction drift, so operators need a way to pin known-good values per model.
+func applySamplingOverrides(o *OpenAIRequest, cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	if cfg.Temperature != nil {
+		o.Temperature = cfg.Temperature
+	}
+	if cfg.TopP != nil {
+		o.TopP = cfg.TopP
+	}
+	if cfg.TopK != nil {
+		o.TopK = cfg.TopK
+	}
+	if cfg.MinP != nil {
+		o.MinP = cfg.MinP
+	}
+	if cfg.PresencePenalty != nil {
+		o.PresencePenalty = cfg.PresencePenalty
+	}
+	if cfg.FrequencyPenalty != nil {
+		o.FrequencyPenalty = cfg.FrequencyPenalty
+	}
+	if cfg.RepetitionPenalty != nil {
+		o.RepetitionPenalty = cfg.RepetitionPenalty
+	}
+}
+
+// clampMaxTokens limits the requested completion length to what the upstream can serve.
+// Claude Code asks for Anthropic-sized outputs (commonly 32k), which a smaller local
+// context window cannot satisfy; without clamping the upstream rejects the whole request
+// mid-session rather than simply producing a shorter answer.
+func clampMaxTokens(requested int, cfg *config.Config) int {
+	if cfg == nil {
+		return requested
+	}
+	limit := cfg.MaxOutputTokens
+	if cfg.ContextWindow > 0 {
+		// Leave room for the prompt itself; ContextReserve is the floor kept free.
+		headroom := cfg.ContextWindow - cfg.ContextReserve
+		if headroom > 0 && (limit == 0 || headroom < limit) {
+			limit = headroom
+		}
+	}
+	if limit > 0 && (requested == 0 || requested > limit) {
+		return limit
+	}
+	return requested
 }
 
 // appendSystemMessage converts Anthropic system content into the active upstream format.
@@ -62,8 +117,6 @@ func appendSystemMessage(o *OpenAIRequest, a *anthropic.Request, cfg *config.Con
 		if len(content) > 0 {
 			o.Messages = append(o.Messages, OpenAIMessage{Role: "system", Content: content})
 		}
-		zero := 0.0
-		o.Temperature = &zero
 		return nil
 	}
 
@@ -220,8 +273,10 @@ func modelCandidates(cfg *config.Config, anthropicModel string) []string {
 	return candidates
 }
 
-// FromOpenAI converts an OpenAI-compatible chat response into an Anthropic message response.
-func FromOpenAI(o *OpenAIResponse, originalModel string) *anthropic.Response {
+// FromOpenAI converts an OpenAI-compatible chat response into an Anthropic message
+// response, applying the same reasoning stripping and tool-call recovery as the streaming
+// path so that both modes present identical content to the client.
+func FromOpenAI(o *OpenAIResponse, originalModel string, cfg *config.Config) *anthropic.Response {
 	ares := &anthropic.Response{
 		ID:    "msg_" + sanitizeID(o.ID),
 		Type:  "message",
@@ -240,22 +295,39 @@ func FromOpenAI(o *OpenAIResponse, originalModel string) *anthropic.Response {
 	if len(ch.Message.Content) > 0 {
 		_ = json.Unmarshal(ch.Message.Content, &textContent)
 	}
+
+	reasoning := firstNonEmpty(ch.Message.ReasoningContent, ch.Message.Reasoning, ch.Message.Thinking)
+	if cfg.StripReasoningEnabled() {
+		visible, inline := StripReasoningText(textContent)
+		textContent = visible
+		reasoning = firstNonEmpty(reasoning, inline)
+	}
+
+	var recovered []TextToolCall
+	if cfg.RecoverTextToolCallsEnabled() {
+		extractor := NewTextToolCallExtractor(true)
+		visible, calls := extractor.Write(textContent)
+		tail, tailCalls := extractor.Flush()
+		textContent = visible + tail
+		recovered = append(calls, tailCalls...)
+	}
+
 	if textContent != "" {
 		ares.Content = append(ares.Content, anthropic.Block{Type: "text", Text: textContent})
 	}
-	if reasoning := firstNonEmpty(ch.Message.ReasoningContent, ch.Message.Reasoning, ch.Message.Thinking); reasoning != "" {
+	if reasoning != "" && cfg.EmitThinkingEnabled() {
 		ares.Content = append([]anthropic.Block{{
 			Type:     "thinking",
 			Thinking: reasoning,
 		}}, ares.Content...)
 	}
 
+	toolBlocks := 0
 	for _, tc := range ch.Message.ToolCalls {
-		var input json.RawMessage
-		if tc.Function.Arguments == "" || !json.Valid([]byte(tc.Function.Arguments)) {
-			input = json.RawMessage(`{}`)
-		} else {
-			input = json.RawMessage(tc.Function.Arguments)
+		input, ok := RepairToolArguments(tc.Function.Arguments)
+		if !ok {
+			// Dropping the call is better than invoking the tool with no arguments.
+			continue
 		}
 		ares.Content = append(ares.Content, anthropic.Block{
 			Type:  "tool_use",
@@ -263,13 +335,23 @@ func FromOpenAI(o *OpenAIResponse, originalModel string) *anthropic.Response {
 			Name:  tc.Function.Name,
 			Input: input,
 		})
+		toolBlocks++
+	}
+	for _, call := range recovered {
+		ares.Content = append(ares.Content, anthropic.Block{
+			Type:  "tool_use",
+			ID:    "toolu_" + RandomID(),
+			Name:  call.Name,
+			Input: call.Arguments,
+		})
+		toolBlocks++
 	}
 
 	if len(ares.Content) == 0 {
 		ares.Content = []anthropic.Block{{Type: "text", Text: ""}}
 	}
 
-	ares.StopReason = FinishReason(ch.FinishReason, len(ch.Message.ToolCalls) > 0)
+	ares.StopReason = NormalizeFinishReason(ch.FinishReason, toolBlocks > 0)
 	return ares
 }
 
@@ -288,6 +370,19 @@ func UsageFromOpenAI(u OpenAIUsage) anthropic.Usage {
 		OutputTokens:         u.CompletionTokens,
 		CacheReadInputTokens: cacheReadTokens,
 	}
+}
+
+// NormalizeFinishReason maps an upstream finish reason to an Anthropic stop reason while
+// keeping it consistent with the blocks actually emitted.
+//
+// An upstream may report "tool_calls" while every call it produced was unusable and had
+// to be dropped. Reporting tool_use in that case leaves the client waiting for a tool
+// block that never arrives, so the turn is reported as ordinary completion instead.
+func NormalizeFinishReason(raw string, hasToolCalls bool) string {
+	if !hasToolCalls && (raw == "tool_calls" || raw == "function_call") {
+		raw = "stop"
+	}
+	return FinishReason(raw, hasToolCalls)
 }
 
 // FinishReason maps OpenAI finish reasons into Anthropic stop reasons.

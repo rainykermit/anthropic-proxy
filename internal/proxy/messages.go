@@ -53,7 +53,12 @@ func (p *Proxy) handleMessages(w http.ResponseWriter, r *http.Request) {
 	p.debugf("[#%d] %s requested_model=%s upstream_model=%s stream=%v tools=%d msgs=%d",
 		reqID, r.URL.Path, areq.Model, oreq.Model, areq.Stream, len(areq.Tools), len(areq.Messages))
 
-	inputTokens := convert.CountOpenAITokens(oreq)
+	// Trim history and size the completion budget before anything is sent upstream.
+	fit := convert.FitContextWindow(oreq, p.cfg)
+	inputTokens := fit.PromptTokens
+	if fit.DroppedMessages > 0 {
+		p.warnf("[#%d] trimmed %d message(s) to fit the context window: %s", reqID, fit.DroppedMessages, fit)
+	}
 	metricLabels := messageMetricLabels{
 		requestedModel: areq.Model,
 		upstreamModel:  oreq.Model,
@@ -113,7 +118,7 @@ func (p *Proxy) handleSync(w http.ResponseWriter, ctx context.Context, areq *ant
 		anthropic.WriteError(w, http.StatusBadGateway, "api_error", "decode: "+err.Error())
 		return
 	}
-	ares := convert.FromOpenAI(&ores, areq.Model)
+	ares := convert.FromOpenAI(&ores, areq.Model, p.cfg)
 	if ares.Usage.InputTokens == 0 && ares.Usage.CacheReadInputTokens == 0 && inputTokens > 0 {
 		ares.Usage.InputTokens = inputTokens
 	}

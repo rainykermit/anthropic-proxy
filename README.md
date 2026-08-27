@@ -113,6 +113,7 @@ Configuration is loaded once at startup from real `ANTHROPIC_PROXY_*` environmen
 ## Documentation
 
 - [Getting Started](docs/getting-started.md)
+- [Running Qwen on SGLang or vLLM](docs/guides/qwen-sglang.md)
 - [Server Deployment](docs/guides/server-deployment.md)
 - [Configuration Reference](docs/reference/configuration.md)
 - [API Reference](docs/reference/api.md)

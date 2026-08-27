@@ -273,7 +273,7 @@ func TestLoadLogLevel(t *testing.T) {
 	}
 }
 
-// TestLoadToolFormatDefaultsAndValidation verifies the XML default and accepted tool modes.
+// TestLoadToolFormatDefaultsAndValidation verifies the native default and accepted tool modes.
 func TestLoadToolFormatDefaultsAndValidation(t *testing.T) {
 	tests := []struct {
 		name string
@@ -281,9 +281,11 @@ func TestLoadToolFormatDefaultsAndValidation(t *testing.T) {
 		want string
 	}{
 		{
-			name: "default xml",
+			// Native function calling is the default: models trained for tool use handle
+			// it far better than a prompt-injected XML convention they have never seen.
+			name: "default native",
 			env:  map[string]string{envUpstreamAPIKey: "key", envDefaultModel: "model"},
-			want: ToolFormatXML,
+			want: ToolFormatNative,
 		},
 		{
 			name: "explicit xml",

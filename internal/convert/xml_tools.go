@@ -2,7 +2,6 @@ package convert
 
 import (
 	"encoding/json"
-	"html"
 	"strings"
 
 	"github.com/thomas-illiet/anthropic-proxy/internal/anthropic"
@@ -41,7 +40,7 @@ func generateXMLToolInstructions(tools []anthropic.Tool) string {
 		if params == "" {
 			params = `{"type":"object","properties":{}}`
 		}
-		definitions = append(definitions, "- **"+tool.Name+"**: "+html.EscapeString(tool.Description)+"\n  Parameters: "+params)
+		definitions = append(definitions, "- **"+tool.Name+"**: "+tool.Description+"\n  Parameters: "+params)
 	}
 	if len(definitions) == 0 {
 		return ""
@@ -77,7 +76,7 @@ func xmlToolCallText(name, args string) string {
 	if strings.TrimSpace(args) == "" || !json.Valid([]byte(args)) {
 		args = "{}"
 	}
-	return `<tool_code name="` + html.EscapeString(name) + `">` + "\n" + args + "\n</tool_code>"
+	return `<tool_code name="` + name + `">` + "\n" + args + "\n</tool_code>"
 }
 
 // xmlToolOutputText wraps tool-result content before sending it back to the upstream model.
@@ -85,18 +84,21 @@ func xmlToolOutputText(content string) string {
 	return "<tool_output>\n" + content + "\n</tool_output>"
 }
 
-// isAssistantPrefill reports whether assistant text is only a partial scaffold that should be dropped.
+// isAssistantPrefill reports whether assistant text is only a partial scaffold that
+// should be dropped rather than replayed as conversation history.
+//
+// This deliberately matches known scaffold fragments exactly. An earlier version also
+// discarded any assistant message of two characters or fewer, which silently deleted
+// real turns such as "Ok" or "42" from the transcript on every subsequent request and
+// made long sessions appear to lose their memory.
 func isAssistantPrefill(content string) bool {
 	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return true
+	}
 	switch trimmed {
 	case "{", "[", "```", `{"`, "[{", "<", "<tool_code", "<tool_code>":
 		return true
 	}
-	if len(trimmed) <= 2 {
-		return true
-	}
-	if strings.HasPrefix(trimmed, "<tool_code") && !strings.Contains(trimmed, "</tool_code>") {
-		return true
-	}
-	return false
+	return strings.HasPrefix(trimmed, "<tool_code") && !strings.Contains(trimmed, "</tool_code>")
 }

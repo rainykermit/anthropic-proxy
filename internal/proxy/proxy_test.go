@@ -734,6 +734,9 @@ func TestNativeStreamEmitsThinking(t *testing.T) {
 
 	cfg := testConfig(upstream.URL)
 	cfg.ToolFormat = config.ToolFormatNative
+	// Reasoning is hidden by default so it cannot leak into the transcript as assistant
+	// text; surfacing it as thinking blocks is opt-in.
+	cfg.EmitThinking = true
 	server := httptest.NewServer(New(cfg).Routes())
 	defer server.Close()
 
@@ -912,8 +915,8 @@ func TestXMLStreamProxyParsesToolCalls(t *testing.T) {
 		if len(req.Tools) != 0 || len(req.ToolChoice) != 0 {
 			t.Fatalf("XML mode forwarded native tools: %+v choice=%s", req.Tools, req.ToolChoice)
 		}
-		if req.Temperature == nil || *req.Temperature != 0 {
-			t.Fatalf("XML mode temperature = %v", req.Temperature)
+		if req.Temperature != nil {
+			t.Fatalf("XML mode must not override temperature, got %v", *req.Temperature)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
@@ -1233,4 +1236,190 @@ func withLabels(base, extra map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// TestNativeStreamStripsInlineReasoning verifies that <think> blocks arriving in the
+// normal content channel never reach the client as assistant text, including when the
+// delimiters are split across chunk boundaries.
+func TestNativeStreamStripsInlineReasoning(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, part := range []string{"<thi", "nk>my secret plan</th", "ink>The answer is 42."} {
+			writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+				"index": 0,
+				"delta": map[string]any{"content": part},
+			}}})
+		}
+		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+			"index":         0,
+			"delta":         map[string]any{},
+			"finish_reason": "stop",
+		}}})
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	got := postStream(t, server.URL, `{"model":"claude-sonnet","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+
+	if strings.Contains(got, "secret plan") || strings.Contains(got, "think") {
+		t.Fatalf("reasoning leaked into the response:\n%s", got)
+	}
+	if !strings.Contains(got, "The answer is 42.") {
+		t.Fatalf("visible text missing:\n%s", got)
+	}
+}
+
+// TestNativeStreamRecoversTextToolCalls verifies that a tool call the upstream failed to
+// parse out of the text channel is still turned into a real tool_use block, which is what
+// keeps the agent loop alive when the serving runtime lacks a matching tool-call parser.
+func TestNativeStreamRecoversTextToolCalls(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, part := range []string{
+			"Let me check. <tool_call>",
+			`{"name": "lookup", "arguments": {"q": "go"}}`,
+			"</tool_call>",
+		} {
+			writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+				"index": 0,
+				"delta": map[string]any{"content": part},
+			}}})
+		}
+		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+			"index":         0,
+			"delta":         map[string]any{},
+			"finish_reason": "stop",
+		}}})
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	got := postStream(t, server.URL, `{"model":"claude-sonnet","max_tokens":32,"stream":true,
+		"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}],
+		"messages":[{"role":"user","content":"hi"}]}`)
+
+	for _, want := range []string{`"type":"tool_use"`, `"name":"lookup"`, `\"q\": \"go\"`, `"stop_reason":"tool_use"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("recovered tool call missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "tool_call>") {
+		t.Fatalf("raw tool markup leaked to the client:\n%s", got)
+	}
+}
+
+// TestNativeStreamDropsUnrepairableToolArguments verifies that arguments which cannot be
+// repaired drop the call and end the turn normally, rather than invoking the tool with an
+// empty object and every argument silently stripped.
+func TestNativeStreamDropsUnrepairableToolArguments(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+			"index": 0,
+			"delta": map[string]any{"tool_calls": []any{map[string]any{
+				"index":    0,
+				"id":       "call_bad",
+				"type":     "function",
+				"function": map[string]any{"name": "lookup", "arguments": "not json at all"},
+			}}},
+		}}})
+		writeSSEChunk(t, w, map[string]any{"choices": []any{map[string]any{
+			"index":         0,
+			"delta":         map[string]any{},
+			"finish_reason": "tool_calls",
+		}}})
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	got := postStream(t, server.URL, `{"model":"claude-sonnet","max_tokens":32,"stream":true,
+		"tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+		"messages":[{"role":"user","content":"hi"}]}`)
+
+	if strings.Contains(got, `"type":"tool_use"`) {
+		t.Fatalf("unrepairable call should not have been emitted:\n%s", got)
+	}
+	if !strings.Contains(got, `"stop_reason":"end_turn"`) {
+		t.Fatalf("stop reason should fall back to end_turn:\n%s", got)
+	}
+	if !strings.Contains(got, "malformed call") {
+		t.Fatalf("client was not told why the call vanished:\n%s", got)
+	}
+}
+
+// TestSamplingOverridesReplaceClientValues verifies configured sampling parameters take
+// precedence over what Claude Code sends, which is how operators pin the values a given
+// open-weight model actually needs.
+func TestSamplingOverridesReplaceClientValues(t *testing.T) {
+	var got convert.OpenAIRequest
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"chatcmpl-1","choices":[{"index":0,"message":{"content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.ToolFormat = config.ToolFormatNative
+	temp, topP, minP := 0.7, 0.8, 0.0
+	topK := 20
+	repetition := 1.05
+	cfg.Temperature, cfg.TopP, cfg.TopK, cfg.MinP, cfg.RepetitionPenalty = &temp, &topP, &topK, &minP, &repetition
+	cfg.MaxOutputTokens = 4096
+
+	server := httptest.NewServer(New(cfg).Routes())
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/messages", "application/json", strings.NewReader(
+		`{"model":"claude-sonnet","max_tokens":32000,"temperature":1,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.ReadAll(resp.Body)
+
+	if got.Temperature == nil || *got.Temperature != 0.7 {
+		t.Fatalf("temperature = %v, want the configured 0.7 to replace the client's 1", got.Temperature)
+	}
+	if got.TopK == nil || *got.TopK != 20 {
+		t.Fatalf("top_k = %v", got.TopK)
+	}
+	if got.RepetitionPenalty == nil || *got.RepetitionPenalty != 1.05 {
+		t.Fatalf("repetition_penalty = %v", got.RepetitionPenalty)
+	}
+	if got.MaxTokens != 4096 {
+		t.Fatalf("max_tokens = %d, want it clamped to 4096", got.MaxTokens)
+	}
+}
+
+// postStream issues one streaming Messages request and returns the raw SSE body.
+func postStream(t *testing.T, baseURL, body string) string {
+	t.Helper()
+	resp, err := http.Post(baseURL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body = %s", resp.StatusCode, raw)
+	}
+	return string(raw)
 }

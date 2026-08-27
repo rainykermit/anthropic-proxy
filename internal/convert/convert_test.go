@@ -310,8 +310,11 @@ func TestToOpenAIXMLToolFallback(t *testing.T) {
 	if len(got.Tools) != 0 || len(got.ToolChoice) != 0 {
 		t.Fatalf("native tools should be omitted in XML mode: tools=%+v choice=%s", got.Tools, got.ToolChoice)
 	}
-	if got.Temperature == nil || *got.Temperature != 0 {
-		t.Fatalf("XML temperature = %v", got.Temperature)
+	// XML mode used to pin temperature to 0. Greedy decoding drives open-weight models
+	// into repetition loops, so the client value is now passed through untouched and
+	// sampling is controlled by configuration instead.
+	if got.Temperature == nil || *got.Temperature != 0.8 {
+		t.Fatalf("XML mode should preserve the requested temperature, got %v", got.Temperature)
 	}
 	if !strings.Contains(string(got.Messages[0].Content), "# TOOL CALLING FORMAT") || !strings.Contains(string(got.Messages[0].Content), "lookup") {
 		t.Fatalf("XML system prompt = %s", got.Messages[0].Content)
@@ -324,7 +327,8 @@ func TestToOpenAIXMLToolFallback(t *testing.T) {
 	}
 }
 
-// TestAssistantPrefillFilteringMatchesAdapter verifies Claude Adapter-style prefill stripping.
+// TestAssistantPrefillFilteringMatchesAdapter verifies that scaffold-only assistant
+// messages are stripped while genuine short replies are preserved as history.
 func TestAssistantPrefillFilteringMatchesAdapter(t *testing.T) {
 	cfg := &config.Config{DefaultModel: "upstream-model", ForceModel: true, ToolFormat: config.ToolFormatNative}
 	req := &anthropic.Request{
@@ -341,8 +345,17 @@ func TestAssistantPrefillFilteringMatchesAdapter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Messages) != 1 || got.Messages[0].Role != "user" {
-		t.Fatalf("prefill messages should be stripped: %+v", got.Messages)
+	// The "{" and unterminated "<tool_code" messages are scaffolds and must go; the
+	// genuine "ok" reply must survive, or every short turn silently vanishes from the
+	// transcript that Claude Code replays on each request.
+	if len(got.Messages) != 2 {
+		t.Fatalf("expected user turn plus the real assistant reply, got %+v", got.Messages)
+	}
+	if got.Messages[0].Role != "user" {
+		t.Fatalf("first message = %+v", got.Messages[0])
+	}
+	if got.Messages[1].Role != "assistant" || string(got.Messages[1].Content) != `"ok"` {
+		t.Fatalf("short assistant reply was not preserved: %+v", got.Messages[1])
 	}
 }
 
@@ -402,7 +415,7 @@ func TestFromOpenAIConvertsResponse(t *testing.T) {
 			FinishReason: "tool_calls",
 		}},
 		Usage: OpenAIUsage{PromptTokens: 3, CompletionTokens: 4},
-	}, "claude")
+	}, "claude", nil)
 
 	if resp.ID != "msg_abc" || resp.Model != "claude" || resp.StopReason != "tool_use" {
 		t.Fatalf("response metadata = %+v", resp)
@@ -415,7 +428,8 @@ func TestFromOpenAIConvertsResponse(t *testing.T) {
 	}
 }
 
-// TestFromOpenAIConvertsThinkingAndInvalidToolArgs verifies reasoning and invalid arguments are safe.
+// TestFromOpenAIConvertsThinkingAndInvalidToolArgs verifies reasoning is gated behind
+// EmitThinking and that unrepairable tool arguments drop the call rather than empty it.
 func TestFromOpenAIConvertsThinkingAndInvalidToolArgs(t *testing.T) {
 	resp := FromOpenAI(&OpenAIResponse{
 		ID: "chatcmpl-reasoning",
@@ -434,16 +448,18 @@ func TestFromOpenAIConvertsThinkingAndInvalidToolArgs(t *testing.T) {
 			},
 			FinishReason: "tool_calls",
 		}},
-	}, "claude")
+	}, "claude", &config.Config{EmitThinking: true})
 
-	if len(resp.Content) != 3 || resp.Content[0].Type != "thinking" || resp.Content[0].Thinking != "private chain" {
+	if len(resp.Content) != 2 || resp.Content[0].Type != "thinking" || resp.Content[0].Thinking != "private chain" {
 		t.Fatalf("thinking content = %+v", resp.Content)
 	}
-	if resp.Content[1].Text != "visible" || resp.Content[2].Name != "lookup" || string(resp.Content[2].Input) != `{}` {
+	if resp.Content[1].Text != "visible" {
 		t.Fatalf("converted content = %+v", resp.Content)
 	}
-	if resp.StopReason != "tool_use" {
-		t.Fatalf("stop reason = %q", resp.StopReason)
+	// Arguments that cannot be repaired must not become an empty object: the client would
+	// then invoke the tool with every argument stripped instead of reporting a failure.
+	if resp.StopReason != "end_turn" {
+		t.Fatalf("stop reason = %q, want end_turn after dropping the malformed call", resp.StopReason)
 	}
 }
 
@@ -462,7 +478,7 @@ func TestFromOpenAIMapsCachedPromptTokens(t *testing.T) {
 				CachedTokens: 40,
 			},
 		},
-	}, "claude")
+	}, "claude", nil)
 
 	if resp.Usage.InputTokens != 60 || resp.Usage.CacheReadInputTokens != 40 || resp.Usage.OutputTokens != 5 {
 		t.Fatalf("usage = %+v", resp.Usage)

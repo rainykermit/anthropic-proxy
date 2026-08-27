@@ -28,6 +28,9 @@ type streamState struct {
 	fallbackToolNames []string
 	usedToolIDs       map[string]bool
 
+	recoveredToolSeq   int
+	malformedToolCalls []string
+
 	inputTokens       int
 	outputTokens      int
 	cacheReadTokens   int
@@ -186,8 +189,10 @@ func (s *streamState) emitThinkingDelta(thinking string) error {
 }
 
 // finish closes open blocks and emits Anthropic message_delta and message_stop events.
+// Whether the turn counts as a tool-use turn is decided by how many tool blocks actually
+// survive argument repair, not by how many the upstream announced.
 func (s *streamState) finish() error {
-	return s.finishWithToolCalls(len(s.toolOrder) > 0)
+	return s.finishWithToolCalls(false)
 }
 
 // finishWithToolCalls closes open blocks and emits the terminal Anthropic SSE events.
@@ -196,13 +201,15 @@ func (s *streamState) finishWithToolCalls(hasToolCalls bool) error {
 		return nil
 	}
 	s.stopped = true
-	if err := s.flushToolCalls(); err != nil {
+	emitted, err := s.flushToolCalls()
+	if err != nil {
 		return err
 	}
+	hasToolCalls = hasToolCalls || emitted > 0
 	if err := s.closeCurrentBlock(); err != nil {
 		return err
 	}
-	stopReason := convert.FinishReason(s.finishReason, hasToolCalls)
+	stopReason := convert.NormalizeFinishReason(s.finishReason, hasToolCalls)
 	if err := s.emit("message_delta", map[string]any{
 		"type": "message_delta",
 		"delta": map[string]any{
