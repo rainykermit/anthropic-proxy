@@ -210,12 +210,33 @@ def check_deployed_version(client):
         r.note("not run from a git checkout, so freshness could not be confirmed")
         return r
 
-    if running != expected:
-        r.fail(f"the running binary is {running} but this checkout is {expected}")
-        r.note("rebuild and restart: make build && sudo systemctl restart anthropic-proxy")
-    else:
+    if commit_of(running) == commit_of(expected):
         r.note("matches the checked-out source")
+        if expected.endswith("-dirty"):
+            r.note("this checkout has uncommitted changes, which are not in the running build")
+        return r
+
+    r.fail(f"the running binary is {running} but this checkout is {expected}")
+    r.note("rebuild and restart: make build && sudo systemctl restart anthropic-proxy")
     return r
+
+
+def commit_of(describe):
+    """Extract the commit hash from a `git describe --tags --always --dirty` string.
+
+    Compare on the commit alone. The surrounding text depends on state that differs
+    legitimately between machines: the same commit reads as "v1.1.0-11-gd9ad383" where the
+    tags have been fetched and bare "d9ad383" where they have not, and a "-dirty" suffix
+    appears whenever the working tree has edits. Comparing whole strings reports identical
+    code as a mismatch.
+    """
+    if not describe:
+        return ""
+    cleaned = describe[: -len("-dirty")] if describe.endswith("-dirty") else describe
+    tail = cleaned.split("-")[-1]
+    if tail.startswith("g") and len(tail) > 1 and all(c in "0123456789abcdef" for c in tail[1:]):
+        tail = tail[1:]
+    return tail
 
 
 def check_models(client):
@@ -458,19 +479,33 @@ def main():
     ap.add_argument("--model", default="claude-sonnet-4-6", help="Anthropic-visible model to request")
     ap.add_argument("--timeout", type=float, default=180.0, help="per-request timeout in seconds")
     ap.add_argument("--verbose", action="store_true", help="dump every SSE event")
+    ap.add_argument("--repeat", type=int, default=1, metavar="N",
+                    help="run the suite N times and report a pass rate per check. Model "
+                         "behaviour is sampled, so a single run cannot distinguish a "
+                         "reliable model from one that happens to succeed this time.")
     args = ap.parse_args()
 
     client = Client(args.url, args.key, args.timeout, args.verbose)
 
     print(f"Verifying {args.url} with model {args.model}\n")
 
-    results = [check_health(client)]
-    if not results[0].ok:
-        report(results)
-        return 1
+    if args.repeat > 1:
+        return report_rates(client, args)
 
-    results.append(check_deployed_version(client))
-    results.append(check_models(client))
+    results = run_suite(client, args)
+    if results is None:
+        return 1
+    return report(results)
+
+
+def run_suite(client, args):
+    """Run every check once. Returns None if the proxy is unreachable."""
+    health = check_health(client)
+    if not health.ok:
+        report([health])
+        return None
+
+    results = [health, check_deployed_version(client), check_models(client)]
     results.append(check_non_streaming(client, args.model))
     results.append(check_streaming(client, args.model))
 
@@ -480,8 +515,60 @@ def main():
     results.append(check_multi_turn_memory(client, args.model))
     results.append(check_token_counting(client, args.model))
     results.append(check_context_budget(client))
+    return results
 
-    return report(results)
+
+def report_rates(client, args):
+    """Run the suite repeatedly and report how often each check passes.
+
+    Sampling makes model behaviour probabilistic, so a check that passes once may still
+    fail regularly in real use. A pass rate distinguishes a model that works from one that
+    merely worked this time, which is the difference that decides whether a model is
+    usable for agent work.
+    """
+    order, passes, totals, failures = [], {}, {}, {}
+
+    for i in range(args.repeat):
+        results = run_suite(client, args)
+        if results is None:
+            return 1
+        for r in results:
+            if r.name not in totals:
+                order.append(r.name)
+                passes[r.name] = totals[r.name] = 0
+                failures[r.name] = []
+            if r.skipped:
+                continue
+            totals[r.name] += 1
+            if r.ok:
+                passes[r.name] += 1
+            elif len(failures[r.name]) < 2:
+                failures[r.name].extend(r.detail[:1])
+        print(f"  run {i + 1} of {args.repeat} complete", file=sys.stderr)
+
+    print()
+    flaky = 0
+    for name in order:
+        total = totals[name]
+        if total == 0:
+            print(f"[SKIP] {name}")
+            continue
+        ok = passes[name]
+        rate = 100.0 * ok / total
+        mark = "PASS" if ok == total else ("FAIL" if ok == 0 else "FLAKY")
+        if ok != total:
+            flaky += 1
+        print(f"[{mark}] {name}: {ok}/{total} ({rate:.0f}%)")
+        for line in failures[name]:
+            print(f"       {line}")
+
+    print()
+    if flaky:
+        print(f"{flaky} check(s) did not pass every run.")
+        print("A check that passes only sometimes will fail intermittently in real use.")
+    else:
+        print(f"All checks passed on every one of {args.repeat} runs.")
+    return 1 if flaky else 0
 
 
 def report(results):

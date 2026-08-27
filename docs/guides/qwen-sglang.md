@@ -221,6 +221,22 @@ checks. The ones that matter most:
 Run it after every model swap and after any change to `.env`. It is the fastest way to
 tell a model problem from a configuration problem.
 
+A single run is not enough to judge a model. Sampling makes behaviour probabilistic, so a
+check can pass once and still fail regularly in use. Measure a rate instead:
+
+```bash
+./scripts/verify-claude-code.py --repeat 10
+```
+
+Anything below 100% on **Tool calling** or **Tool-result round trip** means intermittent
+failures in real work, because a single Claude Code turn needs both to succeed and a task
+chains many turns. Two checks at 80% and 25% give roughly a one-in-five chance of a clean
+two-step turn.
+
+Reliability on these two checks degrades as more tools are offered, and Claude Code offers
+around fifteen. A model measured against the two tools this script uses will do worse in
+practice, not better.
+
 When a check fails, `./scripts/repro-tool-loop.sh` narrows it down: it sends ten variants
 of the same tool-result conversation directly to the model server, each differing by one
 field, so whichever one succeeds names the cause. Two real bugs were found this way that
