@@ -40,6 +40,10 @@ run() {
 
 ASSISTANT_NO_CONTENT='{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/etc/hostname\"}"}}]}'
 ASSISTANT_EMPTY_CONTENT='{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/etc/hostname\"}"}}]}'
+# Same call with arguments as a JSON object rather than an OpenAI-spec string. Qwen chat
+# templates render arguments with `| tojson`, which double-encodes a string and shows the
+# model a malformed version of its own previous turn.
+ASSISTANT_OBJECT_ARGS='{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":{"path":"/etc/hostname"}}}]}'
 ASSISTANT_NULL_CONTENT='{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/etc/hostname\"}"}}]}'
 USER='{"role":"user","content":"What is in the file /etc/hostname?"}'
 TOOL_RESULT='{"role":"tool","tool_call_id":"call_1","content":"biggus-machina"}'
@@ -64,6 +68,13 @@ run "5. tool result carrying a name field" "[$USER,$ASSISTANT_EMPTY_CONTENT,$TOO
 # Streaming, since that is what Claude Code actually uses.
 run "6. tool result, streaming" "[$USER,$ASSISTANT_EMPTY_CONTENT,$TOOL_RESULT]" ',"stream":true'
 
+# The leading hypothesis for a reply that ignores the tool result.
+run "7. tool result, arguments as an OBJECT not a string" "[$USER,$ASSISTANT_OBJECT_ARGS,$TOOL_RESULT]"
+
+# Claude Code always resends the tool list; this checks whether doing so is what derails
+# the model on the turn that should simply read the result and answer.
+run "8. tool result, arguments as object, no tools resent" "[$USER,$ASSISTANT_OBJECT_ARGS,$TOOL_RESULT]" ',"tool_choice":"none"'
+
 cat <<'NOTE'
 
 Reading the result:
@@ -73,4 +84,10 @@ Reading the result:
                         docker logs qwen-sglang --tail 60
   5 passes, 3 fails  -> the chat template requires a name on the tool message.
   6 fails, 3 passes  -> the failure is in the streaming path only.
+
+Then, among the runs that return HTTP 200, read the assistant text in each:
+  the answer should mention "biggus-machina". If 3 returns junk such as an empty
+  ```json fence but 7 answers correctly, the chat template is double-encoding the
+  arguments string and the proxy should send arguments as an object for this backend.
+  If 8 is the only correct one, resending the tool list is derailing the model.
 NOTE
