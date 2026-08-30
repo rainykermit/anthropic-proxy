@@ -4,6 +4,30 @@ This guide covers the server side. The proxy can only translate what the model s
 gives it, so most "the model ignores my tools" and "the model forgot the conversation"
 problems are fixed here rather than in `.env`.
 
+## A known-good configuration
+
+Verified end to end on two RTX 3090s (driver 570.211.01, CUDA 12.8), scoring 100% on every
+check across ten consecutive runs, including tool calling and the tool-result round trip:
+
+| | |
+| --- | --- |
+| Model | `QuantTrio/Qwen3-Coder-30B-A3B-Instruct-AWQ` (4-bit, ~17 GB) |
+| Runtime | `vllm/vllm-openai:v0.11.0` — newest tag satisfying `cuda>=12.8` |
+| Sharding | `--tensor-parallel-size 2 --enable-expert-parallel` |
+| Precision | `--dtype float16` (AWQ Marlin kernels reject bfloat16) |
+| Memory | `--gpu-memory-utilization 0.85`, `--max-num-seqs 32` |
+| Context | `--max-model-len 131072`; 260k KV tokens available |
+| Tools | `--enable-auto-tool-choice --tool-call-parser qwen3_coder` |
+| Measured | 7.92 GiB weights per GPU, ~20 GiB total per card |
+
+Proxy side: `CONTEXT_WINDOW=131072`, `CLIENT_CONTEXT_WINDOW=200000`, `TOOL_FORMAT=native`,
+`DROP_IMAGES=1`, and the Qwen sampling block from `.env.example`.
+
+Two settings need care. `--gpu-memory-utilization 0.90` starts, compiles and captures CUDA
+graphs, then dies at the final warmup allocating 76 MiB; 0.85 leaves the headroom that step
+needs and still yields twice the KV cache the context requires. And SGLang cannot serve
+this model at all on Ampere -- see below.
+
 ## 1. Confirm what you are actually running
 
 ```bash
