@@ -33,11 +33,17 @@ mixture-of-experts model with only ~3B parameters active per token, so it runs a
 speed while following instructions like a much larger one, and it is trained specifically
 for agentic tool use with a 256k native context.
 
-**Weights do not split evenly across `--tp 2`.** Only the experts shard; attention and
-the non-expert layers are replicated on every card, and converting AWQ weights to Marlin
-kernels adds more on top. Measured on two 3090s, the 16.8 GB 4-bit build occupies
-**15.2 GB per GPU**, not the 8.4 GB a naive halving predicts. Budget from the
-`Load weight end ... mem usage=` line in the startup log, never from the file size.
+**How well the weights shard depends on the runtime, not just the model.** Measured on
+two 3090s with the same 16.8 GB 4-bit build:
+
+| Runtime | Weights per GPU | KV cache |
+| --- | --- | --- |
+| SGLang v0.5.2 | 15.2 GB | 97k tokens |
+| vLLM v0.11.0 | 7.9 GB | 277k tokens |
+
+SGLang's Marlin conversion nearly doubles the per-card footprint. Always budget from the
+runtime's own startup log -- `Load weight end ... mem usage=` in SGLang,
+`Model loading took N GiB` in vLLM -- never from the file size or a naive halving.
 
 Quantization on 2x24GB:
 
@@ -99,9 +105,14 @@ Flag by flag, and why each one matters:
   `Restart=always` turns that into a silent loop:
 
   ```bash
-  sudo docker run --rm lmsysorg/sglang:TAG python3 -m sglang.launch_server --help \
-    | grep -E 'expert-parallel|tool-call-parser'
+  sudo docker pull lmsysorg/sglang:TAG        # pull separately, see below
+  sudo timeout 180 docker run --rm lmsysorg/sglang:TAG \
+    python3 -m sglang.launch_server --help 2>&1 | grep -E 'expert-parallel|tool-call-parser'
   ```
+
+  Pull the image in its own command. If the first run of a tag is piped into `grep`, the
+  pull progress is filtered out along with everything else and a multi-gigabyte download
+  looks like a hung terminal. `timeout` bounds it either way.
 
   The same command confirms your tool-call parser exists in that version, which is the
   other thing worth checking before committing to a tag.
@@ -387,6 +398,8 @@ working; fix the server flags anyway, since the net costs quality and latency.
 | `unrecognized arguments: --flag` | Flag renamed between SGLang versions | Check `--help` in the exact image before writing the unit |
 | Long requests fail although the server started | `--context-length` exceeds the allocated KV cache | Set it below the `KV Cache is allocated. #tokens:` figure |
 | `peer access is not supported between these two devices` | No NVLink; traffic goes over PCIe | Harmless warning; `--disable-custom-all-reduce` silences it |
+| vLLM OOMs at `_dummy_sampler_run` after graph capture | `--gpu-memory-utilization` left no room for the logits all-gather | Lower it to 0.85 and cap `--max-num-seqs`; the KV cache usually has room to spare |
+| Every current inference image refuses to start | Driver too old for the image's CUDA | Check `nvidia-smi` against the image's `NVIDIA_REQUIRE_CUDA`; consider upgrading the driver rather than pinning ever-older images |
 | Service restarts forever with no useful output | `Restart=always` looping a startup failure | `systemctl stop` first, then read `journalctl -u <unit> -n 50` |
 | A fix that clearly landed still does not work | Service still running the old binary | `make build && sudo systemctl restart anthropic-proxy`; the Deployed version check catches this |
 | Every response is preceded by a few seconds of delay | `localhost` in the upstream URL resolving to IPv6 first | Use `127.0.0.1`; these servers bind IPv4 only |
