@@ -33,6 +33,12 @@ mixture-of-experts model with only ~3B parameters active per token, so it runs a
 speed while following instructions like a much larger one, and it is trained specifically
 for agentic tool use with a 256k native context.
 
+**Weights do not split evenly across `--tp 2`.** Only the experts shard; attention and
+the non-expert layers are replicated on every card, and converting AWQ weights to Marlin
+kernels adds more on top. Measured on two 3090s, the 16.8 GB 4-bit build occupies
+**15.2 GB per GPU**, not the 8.4 GB a naive halving predicts. Budget from the
+`Load weight end ... mem usage=` line in the startup log, never from the file size.
+
 Quantization on 2x24GB:
 
 | Quant | Weights | Verdict |
@@ -86,8 +92,19 @@ Flag by flag, and why each one matters:
 - `--tp 2` shards the model across both cards. Without it everything lands on GPU 0 and
   the second card sits idle — which is exactly what `nvidia-smi` shows on a misconfigured
   box: one card pinned near 24GB, the other at 4MiB.
-- `--enable-expert-parallel` is **required** for this model at `--tp 2`. Its expert
-  tensors do not divide evenly across two ranks, and startup fails without it.
+- Expert parallelism is **required** for this model at `--tp 2`: its expert tensors do not
+  divide evenly across two ranks. The flag name depends on the SGLang version --
+  `--expert-parallel-size 2` on v0.5.2, `--enable-expert-parallel` on newer builds. Check
+  before you write the unit, because an unknown flag exits the container instantly and
+  `Restart=always` turns that into a silent loop:
+
+  ```bash
+  sudo docker run --rm lmsysorg/sglang:TAG python3 -m sglang.launch_server --help \
+    | grep -E 'expert-parallel|tool-call-parser'
+  ```
+
+  The same command confirms your tool-call parser exists in that version, which is the
+  other thing worth checking before committing to a tag.
 - `--context-length` is the number that must match `ANTHROPIC_PROXY_CONTEXT_WINDOW`.
   If the server's window is smaller than what the proxy believes, requests fail upstream;
   if it is larger, you are wasting VRAM you could give the KV cache.
@@ -147,6 +164,53 @@ Two container-specific notes:
   Blackwell datacenter cards. On consumer Ampere or Ada hardware you want a plain
   `-cuNNN` tag. At the time of writing every `cu128` tag is Blackwell-only, so the newest
   generally usable CUDA 12.x build is `v0.5.2-cu126`.
+
+### SGLang cannot serve AWQ MoE on Ampere
+
+On consumer Ampere cards (RTX 3090, sm_86) SGLang's AWQ mixture-of-experts path is broken.
+It converts AWQ weights to `awq_marlin` kernels at load, then dies during CUDA graph
+capture inside `fused_marlin_moe` with `CUDA error: an illegal memory access was
+encountered`. Forcing fp16 clears an earlier dtype error but not this one, and the log also
+notes there is no tuned MoE kernel config for the 3090. This is tracked upstream in
+sgl-project/sglang#9838 (this exact model and quantization) and #18875 (MoE with expert
+parallelism failing on Ampere under both the Marlin and Triton backends).
+
+**Use vLLM for AWQ MoE on this hardware.** The proxy speaks to any OpenAI-compatible
+server, so only the backend changes. Note the differing flag names:
+
+| SGLang | vLLM |
+| --- | --- |
+| `--context-length` | `--max-model-len` |
+| `--tp` | `--tensor-parallel-size` |
+| `--mem-fraction-static` | `--gpu-memory-utilization` |
+| `--tool-call-parser X` | `--enable-auto-tool-choice --tool-call-parser X` |
+| serves on 30000 | serves on 8000 |
+
+Pin the vLLM tag the same way: `vllm/vllm-openai:latest` requires CUDA 13.0, while
+`v0.11.0` requires 12.8 and runs on a 570-series driver.
+
+SGLang remains a good choice for dense models on this hardware -- Qwen2.5-Coder-7B ran on
+it without trouble. The limitation is specific to quantized MoE.
+
+### Two settings this hardware requires
+
+**`--dtype float16`.** SGLang converts AWQ weights to `awq_marlin` kernels at runtime, and
+the Marlin MoE kernel only accepts fp16. With the default `--dtype auto` the model loads
+as bfloat16 and the server dies during CUDA graph capture with
+`RuntimeError: expected scalar type Half but found BFloat16`. The weights load fine first,
+so the failure looks like a memory problem when it is a dtype mismatch.
+
+**A context length the KV cache can actually hold.** After the weights are placed, the
+startup log reports what is left:
+
+```
+KV Cache is allocated. #tokens: 97366, K size: 2.23 GB, V size: 2.23 GB
+```
+
+`--context-length` must not exceed that token count, or a long request fails at runtime
+even though the server started cleanly. Read the number from the log and set the context
+below it, then set `ANTHROPIC_PROXY_CONTEXT_WINDOW` to the same value. To buy more, raise
+`--mem-fraction-static` a little or halve KV memory with `--kv-cache-dtype fp8_e5m2`.
 
 For a thinking model such as `Qwen3-32B`, add `--reasoning-parser qwen3` so reasoning is
 returned in its own field, and switch the proxy's sampling to `TEMPERATURE=0.6` and
@@ -319,6 +383,10 @@ working; fix the server flags anyway, since the net costs quality and latency.
 | Upstream 500 only on turns that replay a tool call | Assistant message sent with no `content` key | Fixed in the proxy: `content` is always sent, even alongside `tool_calls` |
 | One GPU full, one idle | Missing `--tp 2` | Add `--tp 2` (plus `--enable-expert-parallel` for MoE models) |
 | Container exits 125, `unsatisfied condition: cuda>=NN` | Image needs a newer CUDA than the driver provides | Pin a tag whose `NVIDIA_REQUIRE_CUDA` your driver satisfies |
+| `expected scalar type Half but found BFloat16` at graph capture | AWQ Marlin kernels need fp16 | Add `--dtype float16` |
+| `unrecognized arguments: --flag` | Flag renamed between SGLang versions | Check `--help` in the exact image before writing the unit |
+| Long requests fail although the server started | `--context-length` exceeds the allocated KV cache | Set it below the `KV Cache is allocated. #tokens:` figure |
+| `peer access is not supported between these two devices` | No NVLink; traffic goes over PCIe | Harmless warning; `--disable-custom-all-reduce` silences it |
 | Service restarts forever with no useful output | `Restart=always` looping a startup failure | `systemctl stop` first, then read `journalctl -u <unit> -n 50` |
 | A fix that clearly landed still does not work | Service still running the old binary | `make build && sudo systemctl restart anthropic-proxy`; the Deployed version check catches this |
 | Every response is preceded by a few seconds of delay | `localhost` in the upstream URL resolving to IPv6 first | Use `127.0.0.1`; these servers bind IPv4 only |
