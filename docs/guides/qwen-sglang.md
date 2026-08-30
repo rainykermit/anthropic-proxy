@@ -132,6 +132,21 @@ Two container-specific notes:
   model it parses: an image released before a given model shipped will reject
   `--tool-call-parser` for it with an "invalid choice" error at startup. If you are
   pinning a version rather than using `latest`, pin one released after your model.
+- **`latest` is not a safe default.** It tracks the newest CUDA, which will outrun your
+  driver. Check the image's own requirement rather than reasoning from the driver alone:
+
+  ```bash
+  sudo docker run --rm --entrypoint printenv lmsysorg/sglang:TAG NVIDIA_REQUIRE_CUDA
+  nvidia-smi | head -3     # "CUDA Version:" here must satisfy the above
+  ```
+
+  A mismatch is not a graceful failure. `nvidia-container-cli` refuses to create the
+  container with `unsatisfied condition: cuda>=NN`, and with `Restart=always` systemd
+  loops on it indefinitely rather than surfacing the error.
+- **Beware architecture-suffixed tags.** SGLang publishes `-b200` and `-gb200` builds for
+  Blackwell datacenter cards. On consumer Ampere or Ada hardware you want a plain
+  `-cuNNN` tag. At the time of writing every `cu128` tag is Blackwell-only, so the newest
+  generally usable CUDA 12.x build is `v0.5.2-cu126`.
 
 For a thinking model such as `Qwen3-32B`, add `--reasoning-parser qwen3` so reasoning is
 returned in its own field, and switch the proxy's sampling to `TEMPERATURE=0.6` and
@@ -303,6 +318,8 @@ working; fix the server flags anyway, since the net costs quality and latency.
 | Model repeats its tool call as fenced JSON instead of using the result | `tool_choice` absent from the request | Fixed in the proxy: `tool_choice` now defaults to `"auto"` whenever tools are present |
 | Upstream 500 only on turns that replay a tool call | Assistant message sent with no `content` key | Fixed in the proxy: `content` is always sent, even alongside `tool_calls` |
 | One GPU full, one idle | Missing `--tp 2` | Add `--tp 2` (plus `--enable-expert-parallel` for MoE models) |
+| Container exits 125, `unsatisfied condition: cuda>=NN` | Image needs a newer CUDA than the driver provides | Pin a tag whose `NVIDIA_REQUIRE_CUDA` your driver satisfies |
+| Service restarts forever with no useful output | `Restart=always` looping a startup failure | `systemctl stop` first, then read `journalctl -u <unit> -n 50` |
 | A fix that clearly landed still does not work | Service still running the old binary | `make build && sudo systemctl restart anthropic-proxy`; the Deployed version check catches this |
 | Every response is preceded by a few seconds of delay | `localhost` in the upstream URL resolving to IPv6 first | Use `127.0.0.1`; these servers bind IPv4 only |
 | Client shows a 502 after a long stall | Model server not running | `systemctl status qwen-sglang`; the proxy reports upstream failures verbatim |
