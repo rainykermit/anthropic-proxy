@@ -304,6 +304,8 @@ working; fix the server flags anyway, since the net costs quality and latency.
 | Upstream 500 only on turns that replay a tool call | Assistant message sent with no `content` key | Fixed in the proxy: `content` is always sent, even alongside `tool_calls` |
 | One GPU full, one idle | Missing `--tp 2` | Add `--tp 2` (plus `--enable-expert-parallel` for MoE models) |
 | A fix that clearly landed still does not work | Service still running the old binary | `make build && sudo systemctl restart anthropic-proxy`; the Deployed version check catches this |
+| Every response is preceded by a few seconds of delay | `localhost` in the upstream URL resolving to IPv6 first | Use `127.0.0.1`; these servers bind IPv4 only |
+| Client shows a 502 after a long stall | Model server not running | `systemctl status qwen-sglang`; the proxy reports upstream failures verbatim |
 | Model forgets things although the window is set | `CLIENT_CONTEXT_WINDOW` unset, so the client never compacts | Set it to the window the client assumes, normally 200000 |
 | Turn fails whenever the model server restarts | Retries disabled | `ANTHROPIC_PROXY_UPSTREAM_RETRIES=2` (the default) |
 | Pasting a screenshot fails the request | Text-only model sent an image part | `ANTHROPIC_PROXY_DROP_IMAGES=1` |
