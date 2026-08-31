@@ -20,33 +20,134 @@ import urllib.request
 
 # Abbreviated stand-in for the Claude Code system prompt. The point is to make the model
 # work under a realistic instruction load, not to reproduce the text exactly.
-SYSTEM_PROMPT = (
-    "You are a helpful coding assistant operating in a terminal. You have access to tools "
-    "for reading and writing files and running shell commands. Use the tools available to "
-    "you rather than guessing. When you need information from the filesystem, call the "
-    "appropriate tool. Be concise and direct in your responses."
-)
+# A Claude Code-shaped system prompt. Size matters: the model behaves differently under a
+# few hundred characters of instruction than under the several thousand a real agent sends,
+# and a check that passes on the small version predicts nothing about the large one.
+SYSTEM_PROMPT = """You are Claude Code, Anthropic's official CLI for Claude. You are an
+interactive agent that helps users with software engineering tasks.
 
+# Harness
+- Text you output outside of tool use is displayed to the user as Github-flavored markdown.
+- Tools run behind a user-selected permission mode; a denied call means the user declined it.
+- Prefer the dedicated file/search tools over shell commands when one fits.
+- Reference code as file_path:line_number.
+
+# Delivering work
+Do ordinary work as asked, acting on the actual request rather than on speculation about
+what lies behind it. The requested scope is the deliverable. Interpret ambiguity the way a
+careful colleague would: make routine judgment calls yourself, and check in only when
+different readings would lead to materially different work. Finish the whole task, not just
+the easy parts. Report completion only when fully done.
+
+# Tone and formatting
+Keep responses concise. Avoid unnecessary preamble or postamble. Do not add explanations
+unless the user asks for them. When you run a non-trivial bash command, explain what it
+does and why you are running it, especially when it changes the user's system.
+
+# Following conventions
+When making changes to files, first understand the file's code conventions. Mimic code
+style, use existing libraries and utilities, and follow existing patterns.
+- NEVER assume that a given library is available, even if it is well known. Whenever you
+  write code that uses a library, first check that this codebase already uses it.
+- When you create a new component, first look at existing components to see how they are
+  written, then consider framework choice, naming conventions, and typing.
+- Always follow security best practices. Never introduce code that exposes or logs secrets.
+
+# Task management
+Use the TodoWrite tool to plan and track tasks. Mark todos as completed as soon as you are
+done with each one; do not batch completions.
+
+# Tool usage policy
+- Use specialized tools instead of bash commands when possible. This improves reliability.
+- NEVER use bash commands like find, grep, cat, head or tail unless no specialized tool
+  exists for the job.
+- When making multiple independent tool calls, make them in the same block.
+
+# Environment
+Working directory: /home/user/project
+Is directory a git repo: Yes
+Platform: linux
+Today's date: 2026-08-31
+"""
+
+
+def _tool(name, desc, props, required):
+    return {"name": name, "description": desc,
+            "input_schema": {"type": "object", "properties": props, "required": required}}
+
+
+# Fifteen tools with full descriptions, matching the scale Claude Code actually sends.
+# Reliability degrades as more tools compete for the model's attention, so a two-tool
+# fixture systematically overstates how well a model will hold up in real use.
 TOOLS = [
-    {
-        "name": "read_file",
-        "description": "Read the contents of a file from the local filesystem.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"path": {"type": "string", "description": "Absolute path to the file"}},
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "run_command",
-        "description": "Execute a shell command and return its output.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"command": {"type": "string", "description": "The command to run"}},
-            "required": ["command"],
-        },
-    },
+    _tool("Bash", "Executes a bash command and returns its output.\n\n- Working directory persists between calls, but prefer absolute paths.\n- Command output is displayed to you, not reliably to the user.\n- `timeout` is in milliseconds: default 120000, max 600000.\n- Commit or push only when the user asks.",
+          {"command": {"type": "string", "description": "The command to execute"},
+           "description": {"type": "string", "description": "Clear, concise description of what this command does"},
+           "timeout": {"type": "number", "description": "Optional timeout in milliseconds"}}, ["command"]),
+    _tool("Read", "Reads a file from the local filesystem.\n\n- `file_path` must be an absolute path.\n- Reads up to 2000 lines by default.\n- Results are returned using cat -n format, with line numbers starting at 1.\n- Do NOT re-read a file you just edited to verify.",
+          {"file_path": {"type": "string", "description": "The absolute path to the file to read"},
+           "offset": {"type": "integer", "description": "The line number to start reading from"},
+           "limit": {"type": "integer", "description": "The number of lines to read"}}, ["file_path"]),
+    _tool("Edit", "Performs exact string replacement in a file.\n\n- You must Read the file in this conversation before editing, or the call will fail.\n- `old_string` must match the file exactly, including indentation, and be unique.",
+          {"file_path": {"type": "string", "description": "The absolute path to modify"},
+           "old_string": {"type": "string", "description": "The text to replace"},
+           "new_string": {"type": "string", "description": "The text to replace it with"},
+           "replace_all": {"type": "boolean", "description": "Replace all occurrences"}}, ["file_path", "old_string", "new_string"]),
+    _tool("Write", "Writes a file to the local filesystem, overwriting if one exists. Overwriting an existing file you have not Read will fail. For partial changes, use Edit instead.",
+          {"file_path": {"type": "string", "description": "The absolute path to write"},
+           "content": {"type": "string", "description": "The content to write"}}, ["file_path", "content"]),
+    _tool("Glob", "Fast file pattern matching that works with any codebase size. Supports patterns like '**/*.js'. Returns matching paths sorted by modification time.",
+          {"pattern": {"type": "string", "description": "The glob pattern to match against"},
+           "path": {"type": "string", "description": "The directory to search in"}}, ["pattern"]),
+    _tool("Grep", "A powerful search tool built on ripgrep. Supports full regex syntax, file filtering, and several output modes. Always use this instead of invoking grep through Bash.",
+          {"pattern": {"type": "string", "description": "The regular expression to search for"},
+           "path": {"type": "string", "description": "File or directory to search in"},
+           "glob": {"type": "string", "description": "Glob pattern to filter files"},
+           "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"]}}, ["pattern"]),
+    _tool("TodoWrite", "Create and manage a structured task list for the current work session. This tracks progress and gives the user visibility into what you are doing.",
+          {"todos": {"type": "array", "description": "The updated todo list",
+                     "items": {"type": "object", "properties": {
+                         "content": {"type": "string"},
+                         "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                         "activeForm": {"type": "string"}}}}}, ["todos"]),
+    _tool("WebFetch", "Fetches a URL, converts the page to markdown, and answers a prompt against it. Fails on authenticated URLs. Responses are cached for 15 minutes per URL.",
+          {"url": {"type": "string", "description": "The URL to fetch"},
+           "prompt": {"type": "string", "description": "The prompt to run on the content"}}, ["url", "prompt"]),
+    _tool("WebSearch", "Search the web. Returns result blocks with titles and URLs. Use allowed_domains and blocked_domains to filter.",
+          {"query": {"type": "string", "description": "The search query"},
+           "allowed_domains": {"type": "array", "items": {"type": "string"}}}, ["query"]),
+    _tool("Task", "Launch a new agent to handle complex, multi-step tasks. Do not spawn agents unless the user asks.",
+          {"description": {"type": "string", "description": "A short 3-5 word description"},
+           "prompt": {"type": "string", "description": "The task for the agent"},
+           "subagent_type": {"type": "string", "description": "Which agent type to use"}}, ["description", "prompt"]),
+    _tool("NotebookEdit", "Replaces the contents of a specific cell in a Jupyter notebook. Use insert to add a cell, delete to remove one.",
+          {"notebook_path": {"type": "string"}, "cell_id": {"type": "string"},
+           "new_source": {"type": "string"},
+           "edit_mode": {"type": "string", "enum": ["replace", "insert", "delete"]}}, ["notebook_path", "new_source"]),
+    _tool("BashOutput", "Retrieves output from a running or completed background bash shell. Returns only new output since the last check.",
+          {"bash_id": {"type": "string", "description": "The background shell ID"},
+           "filter": {"type": "string", "description": "Optional regex to filter lines"}}, ["bash_id"]),
+    _tool("KillShell", "Kills a running background bash shell by its ID.",
+          {"shell_id": {"type": "string", "description": "The shell ID to kill"}}, ["shell_id"]),
+    _tool("SlashCommand", "Execute a slash command within the main conversation.",
+          {"command": {"type": "string", "description": "The command with its arguments"}}, ["command"]),
+    _tool("AskUserQuestion", "Use only when blocked on a decision that is genuinely the user's to make.",
+          {"questions": {"type": "array", "items": {"type": "object", "properties": {
+              "question": {"type": "string"}, "header": {"type": "string"}}}}}, ["questions"]),
 ]
+
+# Plausible output per tool, so the second turn sees a coherent transcript. A result that
+# does not answer the question makes the model reasonably call another tool, which would
+# be scored as a failure that is really a fixture defect.
+TOOL_RESULTS = {
+    "Bash": "/home/user/project",
+    "Read": "biggus-machina",
+    "Glob": "main.go\ninternal/proxy/proxy.go",
+    "Grep": "internal/proxy/stream.go:42: // TODO",
+}
+DEFAULT_TOOL_RESULT = "biggus-machina"
+
+
 
 # Markup that must never reach the client as assistant text.
 LEAK_MARKERS = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<function=", "<tool_code"]
@@ -348,11 +449,24 @@ def check_tool_call(client, model):
 
 
 def check_tool_result_loop(client, model, call):
-    """Feed a tool result back and confirm the model uses it -- the core agent loop."""
+    """Feed back the result of the call the model actually made -- the core agent loop.
+
+    The replayed transcript must be coherent: the tool named, its arguments, and the result
+    all have to belong together. Answering a "read this file" call with a directory listing
+    makes the model reasonably call another tool, which would score as a failure that is
+    really a defect in the test.
+    """
     r = Result("Tool-result round trip")
     if not call:
         r.skip("skipped: no tool call was produced to answer")
         return r
+    try:
+        args = json.loads(call["args"]) if call["args"] else {}
+    except json.JSONDecodeError:
+        r.skip("skipped: the tool call's arguments were not valid JSON")
+        return r
+
+    result = TOOL_RESULTS.get(call["name"], DEFAULT_TOOL_RESULT)
     try:
         events = client.stream({
             "model": model,
@@ -362,21 +476,27 @@ def check_tool_result_loop(client, model, call):
             "messages": [
                 {"role": "user", "content": "What is in the file /etc/hostname?"},
                 {"role": "assistant", "content": [{
-                    "type": "tool_use", "id": call["id"], "name": call["name"],
-                    "input": json.loads(call["args"]) if call["args"] else {},
+                    "type": "tool_use", "id": call["id"], "name": call["name"], "input": args,
                 }]},
                 {"role": "user", "content": [{
-                    "type": "tool_result", "tool_use_id": call["id"],
-                    "content": "biggus-machina",
+                    "type": "tool_result", "tool_use_id": call["id"], "content": result,
                 }]},
             ],
         })
         got = collect(events)
         check_leaks(r, got["text"], "assistant text")
 
-        if "biggus-machina" not in got["text"]:
-            r.fail("the model did not use the tool result in its answer; tool results are not landing")
-        r.note(f"answered: {got['text'].strip()[:120]!r}")
+        marker = result.splitlines()[0][:12].lower()
+        if marker in got["text"].lower():
+            r.note(f"answered from the result: {got['text'].strip()[:110]!r}")
+            return r
+
+        if got["tools"]:
+            r.fail(f"called {[t['name'] for t in got['tools']]} again instead of answering "
+                   f"from the {call['name']} result it was given")
+        else:
+            r.fail("the model did not use the tool result in its answer")
+            r.note(f"it said: {got['text'].strip()[:160]!r}")
     except urllib.error.HTTPError as e:
         r.fail(f"HTTP {e.code}: {e.read().decode()[:300]}")
     except Exception as e:
