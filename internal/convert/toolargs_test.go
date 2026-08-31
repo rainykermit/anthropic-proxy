@@ -163,3 +163,88 @@ func TestTextToolCallExtractorHandlesBothMarkerStyles(t *testing.T) {
 		})
 	}
 }
+
+// TestTextToolCallExtractorBareFunctionBlock reproduces output captured from a live
+// vLLM + Qwen3-Coder deployment: the upstream tool-call parser consumed the opening
+// <tool_call> wrapper, failed on the rest, and passed it through as assistant text --
+// leaving a bare <function=...> block and an orphaned closing tag.
+func TestTextToolCallExtractorBareFunctionBlock(t *testing.T) {
+	body := "I'll check what directory we're currently in.\n\n" +
+		"<function=Bash>\n<parameter=command>\npwd\n</parameter>\n" +
+		"<parameter=description>\nCheck current working directory\n</parameter>\n</function>\n</tool_call>"
+
+	e := NewTextToolCallExtractor(true)
+	visible, calls := e.Write(body)
+	tail, more := e.Flush()
+	visible += tail
+	calls = append(calls, more...)
+
+	if len(calls) != 1 {
+		t.Fatalf("got %d calls, want 1. visible=%q", len(calls), visible)
+	}
+	if calls[0].Name != "Bash" {
+		t.Fatalf("name = %q, want Bash", calls[0].Name)
+	}
+
+	var args map[string]string
+	if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+		t.Fatalf("arguments are not valid JSON: %s", calls[0].Arguments)
+	}
+	if args["command"] != "pwd" {
+		t.Fatalf("command = %q, want pwd", args["command"])
+	}
+	if args["description"] != "Check current working directory" {
+		t.Fatalf("description = %q", args["description"])
+	}
+
+	// The prose survives; none of the markup reaches the user.
+	if !strings.Contains(visible, "I'll check what directory") {
+		t.Fatalf("assistant prose was lost: %q", visible)
+	}
+	for _, leak := range []string{"<function=", "</function>", "</tool_call>", "<parameter="} {
+		if strings.Contains(visible, leak) {
+			t.Fatalf("visible text leaked %q: %q", leak, visible)
+		}
+	}
+}
+
+// A stranded closing tag on its own must never surface as assistant text.
+func TestTextToolCallExtractorStripsOrphanClosingTag(t *testing.T) {
+	e := NewTextToolCallExtractor(true)
+	visible, calls := e.Write("Here is the answer.\n</tool_call>")
+	tail, _ := e.Flush()
+	visible += tail
+
+	if len(calls) != 0 {
+		t.Fatalf("unexpected calls: %+v", calls)
+	}
+	if strings.Contains(visible, "tool_call") {
+		t.Fatalf("orphan marker leaked: %q", visible)
+	}
+	if !strings.Contains(visible, "Here is the answer.") {
+		t.Fatalf("text was lost: %q", visible)
+	}
+}
+
+// The bare form must also survive being split across streaming chunks.
+func TestTextToolCallExtractorBareFunctionSplitAcrossChunks(t *testing.T) {
+	chunks := []string{"Let me look. <func", "tion=Read>\n<parameter=pa", "th>\n/etc/hostname\n</parameter>\n", "</function>"}
+	e := NewTextToolCallExtractor(true)
+	var visible string
+	var calls []TextToolCall
+	for _, c := range chunks {
+		v, cc := e.Write(c)
+		visible += v
+		calls = append(calls, cc...)
+	}
+	v, cc := e.Flush()
+	visible += v
+	calls = append(calls, cc...)
+
+	if len(calls) != 1 || calls[0].Name != "Read" {
+		t.Fatalf("calls = %+v, visible = %q", calls, visible)
+	}
+	if string(calls[0].Arguments) != `{"path":"/etc/hostname"}` {
+		t.Fatalf("arguments = %s", calls[0].Arguments)
+	}
+}

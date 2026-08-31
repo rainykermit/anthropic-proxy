@@ -9,10 +9,24 @@ import (
 // Markers that delimit a tool call emitted as plain text. Different runtimes and chat
 // templates use different ones, and a model will fall back to a format it saw in training
 // whenever the server's parser fails to capture its preferred one.
-var textToolCallMarkers = []struct{ open, close string }{
-	{"<tool_call>", "</tool_call>"},
-	{"<function_call>", "</function_call>"},
+var textToolCallMarkers = []struct {
+	open, close string
+	// keepDelimiters retains the opening and closing markers in the body handed to the
+	// parser. The Qwen3-Coder form carries the tool name inside its opening tag
+	// (<function=Bash>), so discarding the delimiter would discard the name.
+	keepDelimiters bool
+}{
+	{"<tool_call>", "</tool_call>", false},
+	{"<function_call>", "</function_call>", false},
+	// A bare <function=...> block with no <tool_call> wrapper. This occurs when an
+	// upstream tool-call parser consumes the opening wrapper, fails to parse what
+	// follows, and passes the remainder through as assistant text.
+	{"<function=", "</function>", true},
 }
+
+// orphanToolMarkers are closing tags left behind when an upstream parser consumed the
+// matching opener. They carry no content and must not reach the user as text.
+var orphanToolMarkers = []string{"</tool_call>", "</function_call>", "<tool_call>", "<function_call>"}
 
 var (
 	// Qwen3-Coder emits nested pseudo-XML rather than JSON inside <tool_call>.
@@ -46,8 +60,12 @@ type TextToolCallExtractor struct {
 	enabled bool
 	inCall  bool
 	// closer is the terminator for the marker that opened the call currently being read.
-	closer  string
-	pending string
+	closer string
+	// openText and closeText are the delimiters re-attached to the body before parsing,
+	// empty unless the active marker keeps them.
+	openText  string
+	closeText string
+	pending   string
 }
 
 // NewTextToolCallExtractor creates an extractor. When enabled is false it is a passthrough.
@@ -92,13 +110,13 @@ func (e *TextToolCallExtractor) drain(final bool) (string, []TextToolCall) {
 			if idx < 0 {
 				if final {
 					// Unterminated block: surface the raw text rather than dropping it.
-					visible.WriteString(e.pending)
+					visible.WriteString(e.openText + e.pending)
 					e.pending = ""
 					e.inCall = false
 				}
 				break
 			}
-			if call, ok := parseTextToolCall(e.pending[:idx]); ok {
+			if call, ok := parseTextToolCall(e.openText + e.pending[:idx] + e.closeText); ok {
 				calls = append(calls, call)
 			}
 			e.pending = e.pending[idx+len(e.closer):]
@@ -114,6 +132,10 @@ func (e *TextToolCallExtractor) drain(final bool) (string, []TextToolCall) {
 			for _, m := range textToolCallMarkers {
 				if m.open == marker {
 					e.closer = m.close
+					e.openText, e.closeText = "", ""
+					if m.keepDelimiters {
+						e.openText, e.closeText = m.open, m.close
+					}
 				}
 			}
 			continue
@@ -132,7 +154,19 @@ func (e *TextToolCallExtractor) drain(final bool) (string, []TextToolCall) {
 		visible.WriteString(e.pending)
 		e.pending = ""
 	}
-	return visible.String(), calls
+	return stripOrphanToolMarkers(visible.String()), calls
+}
+
+// stripOrphanToolMarkers removes tool-call delimiters left stranded in visible text when
+// an upstream parser consumed only part of a call.
+func stripOrphanToolMarkers(text string) string {
+	if text == "" {
+		return text
+	}
+	for _, marker := range orphanToolMarkers {
+		text = strings.ReplaceAll(text, marker, "")
+	}
+	return text
 }
 
 // parseTextToolCall interprets the body of a <tool_call> block in either the Hermes-style
